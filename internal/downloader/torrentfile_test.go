@@ -86,3 +86,23 @@ func TestSanitizeFileName(t *testing.T) {
 		t.Fatalf("文件名可能被解析为路径: %q", got)
 	}
 }
+
+func TestSelectionRoundTrip(t *testing.T) {
+	raw := encodeSelection([]int{3, 1, 1, 9})
+	if raw != "[1,3,9]" {
+		t.Fatalf("选择应排序去重后序列化: %s", raw)
+	}
+	got := decodeSelection(raw)
+	if len(got) != 3 || got[0] != 1 || got[1] != 3 || got[2] != 9 {
+		t.Fatalf("反序列化错误: %v", got)
+	}
+
+	all := wantedFiles("", 4)
+	if len(all) != 4 || !all[0] || !all[3] {
+		t.Fatalf("空选择应表示全部文件: %v", all)
+	}
+	part := wantedFiles(raw, 4)
+	if len(part) != 2 || !part[1] || !part[3] || part[2] {
+		t.Fatalf("越界下标应被忽略: %v", part)
+	}
+}

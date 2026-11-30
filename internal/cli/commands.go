@@ -1,4 +1,4 @@
-package main
+package cli
 
 import (
 	"errors"
@@ -8,17 +8,18 @@ import (
 	"github.com/anacrolix/torrent/metainfo"
 
 	"mago/internal/format"
+	"mago/internal/i18n"
 	"mago/internal/store"
 )
 
 func (a *App) add(args []string) error {
 	if len(args) != 2 {
-		printUsage()
-		return errors.New("add 需要一个磁力链接参数")
+		PrintUsage()
+		return i18n.Error("cli.add.need_arg")
 	}
 	magnet, err := metainfo.ParseMagnetUri(args[1])
 	if err != nil {
-		return fmt.Errorf("无效的磁力链接: %w", err)
+		return i18n.Error("cli.add.invalid", err)
 	}
 	infohash := magnet.InfoHash.HexString()
 	existing, err := a.st.Get(infohash)
@@ -35,7 +36,7 @@ func (a *App) add(args []string) error {
 	if err := a.st.Upsert(task); err != nil {
 		return err
 	}
-	fmt.Printf("已添加任务: %s | 名称: %s\n", infohash, magnet.DisplayName)
+	fmt.Print(i18n.T("cli.add.added", infohash, magnet.DisplayName))
 	if existed {
 		a.printDuplicateHint(existing)
 	}
@@ -44,35 +45,35 @@ func (a *App) add(args []string) error {
 
 func (a *App) printDuplicateHint(existing store.Task) {
 	if existing.CompletedAt.IsZero() {
-		fmt.Printf("提示: 该磁力已在历史记录中（累计添加 %d 次），已更新记录并继续下载；已完成的文件不会重复下载。\n",
-			existing.AddCount+1)
+		fmt.Print(i18n.T("cli.add.dup_unfinished", existing.AddCount+1))
 		return
 	}
-	fmt.Printf("提示: 该磁力上次完成于 %s，本次会重新校验；已完成的文件不会重复下载。\n",
-		existing.CompletedAt.Format(time.RFC3339))
+	fmt.Print(i18n.T("cli.add.dup_completed", existing.CompletedAt.Format(time.RFC3339)))
 }
 
 func (a *App) list(args []string) error {
 	if len(args) != 1 {
-		printUsage()
-		return errors.New("list 不接受额外参数")
+		PrintUsage()
+		return i18n.Error("cli.list.need_no_args")
 	}
 	tasks, err := a.st.List()
 	if err != nil {
 		return err
 	}
 	if len(tasks) == 0 {
-		fmt.Println("暂无任务。使用 magdown add <magnet> 添加。")
+		fmt.Println(i18n.T("cli.list.empty"))
 		return nil
 	}
-	fmt.Printf("%-12s %-12s %8s %-12s %-25s %s\n", "INFOHASH", "状态", "进度", "速度", "添加时间", "名称")
+	fmt.Printf(i18n.T("cli.list.header"),
+		i18n.T("cli.col.infohash"), i18n.T("cli.col.status"), i18n.T("cli.col.progress"),
+		i18n.T("cli.col.speed"), i18n.T("cli.col.added"), i18n.T("cli.col.name"))
 	for _, t := range tasks {
-		fmt.Printf("%-12s %-12s %7.2f%% %-12s %-25s %s\n",
-			format.ShortHash(t.InfoHash), t.Status, t.Progress,
+		fmt.Printf(i18n.T("cli.list.row"),
+			format.ShortHash(t.InfoHash), i18n.Status(t.Status), t.Progress,
 			format.HumanBytes(int64(t.DownloadRate))+"/s", t.AddedAt.Format(time.RFC3339),
 			format.Truncate(t.Name, 40))
 		if t.Error != "" {
-			fmt.Printf("    └─ 错误: %s\n", t.Error)
+			fmt.Print(i18n.T("cli.list.error", t.Error))
 		}
 	}
 	return nil
@@ -80,8 +81,8 @@ func (a *App) list(args []string) error {
 
 func (a *App) history(args []string) error {
 	if len(args) > 2 {
-		printUsage()
-		return errors.New("history 最多接受一个 infohash 参数")
+		PrintUsage()
+		return i18n.Error("cli.history.too_many")
 	}
 	if len(args) == 2 {
 		return a.showHistory(args[1])
@@ -98,20 +99,21 @@ func (a *App) showHistory(input string) error {
 	if err != nil {
 		return err
 	}
-	completed := "未完成"
+	completed := i18n.T("cli.history.incomplete")
 	if !t.CompletedAt.IsZero() {
 		completed = t.CompletedAt.Format(time.RFC3339)
 	}
-	fmt.Printf("INFOHASH:   %s\n状态:       %s\n", t.InfoHash, t.Status)
-	fmt.Printf("进度:       %.2f%% (%s/%s)\n", t.Progress,
-		format.HumanBytes(t.DownloadedBytes), format.HumanBytes(t.TotalBytes))
-	fmt.Printf("下载速度:   %s/s | 活跃 peer: %d\n", format.HumanBytes(int64(t.DownloadRate)), t.ActivePeers)
-	fmt.Printf("添加时间:   %s\n完成时间:   %s\n添加次数:   %d\n",
-		t.AddedAt.Format(time.RFC3339), completed, t.AddCount)
-	fmt.Printf("磁力链接:   %s\n", t.Magnet)
-	fmt.Printf("名称:       %s\n", t.Name)
+	fmt.Print(i18n.T("cli.history.detail_header", t.InfoHash, i18n.Status(t.Status)))
+	fmt.Print(i18n.T("cli.history.detail_progress", t.Progress,
+		format.HumanBytes(t.DownloadedBytes), format.HumanBytes(t.TotalBytes)))
+	fmt.Print(i18n.T("cli.history.detail_speed",
+		format.HumanBytes(int64(t.DownloadRate)), t.ActivePeers))
+	fmt.Print(i18n.T("cli.history.detail_times",
+		t.AddedAt.Format(time.RFC3339), completed, t.AddCount))
+	fmt.Print(i18n.T("cli.history.detail_magnet", t.Magnet))
+	fmt.Print(i18n.T("cli.history.detail_name", t.Name))
 	if t.Error != "" {
-		fmt.Printf("错误:       %s\n", t.Error)
+		fmt.Printf("%-12s %s\n", i18n.T("cli.col.error")+":", t.Error)
 	}
 	return nil
 }
@@ -122,18 +124,20 @@ func (a *App) listHistory() error {
 		return err
 	}
 	if len(tasks) == 0 {
-		fmt.Println("暂无历史记录。使用 magdown add <magnet> 添加。")
+		fmt.Println(i18n.T("cli.history.empty"))
 		return nil
 	}
-	fmt.Printf("%-12s %-12s %8s %-25s %-25s %8s %s\n",
-		"INFOHASH", "状态", "进度", "添加时间", "完成时间", "次数", "名称")
+	fmt.Printf(i18n.T("cli.history.header"),
+		i18n.T("cli.col.infohash"), i18n.T("cli.col.status"), i18n.T("cli.col.progress"),
+		i18n.T("cli.col.added"), i18n.T("cli.col.completed"), i18n.T("cli.col.count"),
+		i18n.T("cli.col.name"))
 	for _, t := range tasks {
 		completed := "-"
 		if !t.CompletedAt.IsZero() {
 			completed = t.CompletedAt.Format(time.RFC3339)
 		}
-		fmt.Printf("%-12s %-12s %7.2f%% %-25s %-25s %8d %s\n",
-			format.ShortHash(t.InfoHash), t.Status, t.Progress,
+		fmt.Printf(i18n.T("cli.history.row"),
+			format.ShortHash(t.InfoHash), i18n.Status(t.Status), t.Progress,
 			t.AddedAt.Format(time.RFC3339), completed, t.AddCount,
 			format.Truncate(t.Name, 40))
 	}
@@ -142,8 +146,8 @@ func (a *App) listHistory() error {
 
 func (a *App) resume(args []string) error {
 	if len(args) != 2 {
-		printUsage()
-		return errors.New("resume 需要一个 infohash 参数")
+		PrintUsage()
+		return i18n.Error("cli.resume.need_arg")
 	}
 	infohash, err := a.st.ResolveInfoHash(args[1])
 	if err != nil {
@@ -152,14 +156,14 @@ func (a *App) resume(args []string) error {
 	if err := a.st.SetStatus(infohash, store.StatusDownloading); err != nil {
 		return err
 	}
-	fmt.Printf("已恢复任务: %s\n", infohash)
+	fmt.Print(i18n.T("cli.resume.done", infohash))
 	return a.runDownloads()
 }
 
 func (a *App) pause(args []string) error {
 	if len(args) != 2 {
-		printUsage()
-		return errors.New("pause 需要一个 infohash 参数")
+		PrintUsage()
+		return i18n.Error("cli.pause.need_arg")
 	}
 	infohash, err := a.st.ResolveInfoHash(args[1])
 	if err != nil {
@@ -168,6 +172,6 @@ func (a *App) pause(args []string) error {
 	if err := a.st.SetStatus(infohash, store.StatusPaused); err != nil {
 		return err
 	}
-	fmt.Printf("已暂停任务: %s（下次启动下载时不会恢复）\n", infohash)
+	fmt.Print(i18n.T("cli.pause.done", infohash))
 	return nil
 }

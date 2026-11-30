@@ -15,8 +15,11 @@ runtimes/
 *.test
 *.out
 
-# scripts/dev.sh package 生成的发布包
+# scripts/dev.sh package 生成的发布包、MyGo 打包产物与更新签名密钥
 /dist/
+/build/
+/.mygo/
+/.update-keys/
 
 # 编辑器与系统文件
 .idea/

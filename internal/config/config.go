@@ -9,41 +9,48 @@ import (
 	"strings"
 
 	"github.com/BurntSushi/toml"
+
+	"mago/internal/i18n"
 )
 
 // ErrCreated 表示首次运行时已写出默认配置文件；此时应提示用户修改后重新运行。
-var ErrCreated = errors.New("默认配置文件已生成")
+var ErrCreated = i18n.Error("err.config_created")
 
-const defaultConfigTemplate = `# 磁力下载客户端配置（magdown）
-# 修改后需重启程序生效；限速无法在运行中动态调整。
-# 相对路径均相对于 runtimes 目录（可执行文件位于 runtimes/bin 时）。
-
-[download]
-# 文件保存目录
-dir = "./downloads"
-# 下载限速（KB/s），0 表示不限速
-rate_limit_kb = 0
-
-[network]
-# BT 监听端口，0 表示随机
-listen_port = 42069
-# 是否启用上传（建议保持 true，有助于获取 peer）
-enable_upload = true
-# 最大连接 peer 数（对每个 torrent 生效）
-max_peers = 50
-# 等待磁力元数据的最长秒数，超时则放弃该任务
-magnet_timeout_sec = 120
-
-[storage]
-# 状态数据库路径（纯 Go SQLite）
-state_db = "./state/state.db"
-# piece 完成度持久化目录（断点续传关键，使用 BoltDB 后端，无 CGO）
-completion_dir = "./completion"
-# 元数据获取成功后是否导出 .torrent 种子文件
-save_torrent = true
-# 种子文件保存目录
-torrent_dir = "./torrents"
-`
+// defaultConfigTemplate 按当前语言生成带注释的默认配置模板。
+func defaultConfigTemplate() string {
+	return strings.Join([]string{
+		i18n.T("config.comment.header"),
+		i18n.T("config.comment.restart"),
+		i18n.T("config.comment.relative"),
+		"",
+		"[download]",
+		i18n.T("config.comment.download_dir"),
+		`dir = "./downloads"`,
+		i18n.T("config.comment.rate_limit"),
+		"rate_limit_kb = 0",
+		"",
+		"[network]",
+		i18n.T("config.comment.listen_port"),
+		"listen_port = 42069",
+		i18n.T("config.comment.enable_upload"),
+		"enable_upload = true",
+		i18n.T("config.comment.max_peers"),
+		"max_peers = 50",
+		i18n.T("config.comment.magnet_timeout"),
+		"magnet_timeout_sec = 120",
+		"",
+		"[storage]",
+		i18n.T("config.comment.state_db"),
+		`state_db = "./state/state.db"`,
+		i18n.T("config.comment.completion_dir"),
+		`completion_dir = "./completion"`,
+		i18n.T("config.comment.save_torrent"),
+		"save_torrent = true",
+		i18n.T("config.comment.torrent_dir"),
+		`torrent_dir = "./torrents"`,
+		"",
+	}, "\n")
+}
 
 // Config 保存所有用户可调参数；代码中不硬编码这些值。
 type Config struct {
@@ -80,24 +87,74 @@ func (c *Config) SaveTorrentEnabled() bool {
 // BaseDir 返回运行时根目录：若可执行文件位于 runtimes 目录树内，则返回该
 // runtimes 目录；否则退化为可执行文件所在目录，保持独立部署时的行为。
 func BaseDir() (string, error) {
+	if v := strings.TrimSpace(os.Getenv("MAGO_RUNTIMES")); v != "" {
+		abs, err := filepath.Abs(v)
+		if err != nil {
+			return "", i18n.Errorf("err.resolve_runtimes", err)
+		}
+		return abs, nil
+	}
 	exe, err := os.Executable()
 	if err != nil {
-		return "", fmt.Errorf("定位可执行文件失败: %w", err)
+		return "", i18n.Errorf("err.locate_exe", err)
 	}
-	exe, err = filepath.EvalSymlinks(exe)
-	if err != nil {
-		return "", fmt.Errorf("解析可执行文件路径失败: %w", err)
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = resolved
 	}
-	for dir := filepath.Dir(exe); ; dir = filepath.Dir(dir) {
+	return baseDirFrom(exe), nil
+}
+
+// baseDirFrom 从可执行文件位置向上寻找项目根目录：优先命中 runtimes 目录，
+// 其次命中 mygo.json（MyGo 开发的二进制位于 .mygo/dev/<os>-<arch>/ 下）。
+// 开发模式使用独立的 runtimes/dev，不与正式版争用完成度库和下载会话。
+// 都找不到时退化为可执行文件同级，保持独立部署的行为。
+func baseDirFrom(exe string) string {
+	start := filepath.Dir(exe)
+	// MyGo 在启动时 Unset MYGO_DEV，因此不能只看环境变量，还要看路径。
+	dev := os.Getenv("MYGO_DEV") == "1" || isDevExecutable(exe)
+	for dir := start; ; dir = filepath.Dir(dir) {
 		if strings.EqualFold(filepath.Base(dir), "runtimes") {
-			return dir, nil
+			return withDev(dir, dev)
+		}
+		if info, err := os.Stat(filepath.Join(dir, "runtimes")); err == nil && info.IsDir() {
+			return withDev(filepath.Join(dir, "runtimes"), dev)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "mygo.json")); err == nil {
+			return withDev(filepath.Join(dir, "runtimes"), dev)
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
 			break
 		}
 	}
-	return filepath.Dir(exe), nil
+	return start
+}
+
+func withDev(base string, dev bool) string {
+	if dev {
+		return filepath.Join(base, "dev")
+	}
+	return base
+}
+
+func isDevExecutable(exe string) bool {
+	return strings.Contains(strings.ToLower(filepath.ToSlash(exe)), "/.mygo/dev/")
+}
+
+// DevMode 报告当前是否运行在 mygo dev 构建中。MyGo 启动时会清掉 MYGO_DEV，
+// 因此同时按可执行文件路径判断。
+func DevMode() bool {
+	if os.Getenv("MYGO_DEV") == "1" {
+		return true
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return false
+	}
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = resolved
+	}
+	return isDevExecutable(exe)
 }
 
 // Path 返回配置文件路径：放在 runtimes/config/config.toml（若存在 runtimes 目录），
@@ -127,13 +184,13 @@ func Load(path string) (*Config, error) {
 func load(path, base string) (*Config, error) {
 	if _, err := os.Stat(path); err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("检查配置文件 %s 失败: %w", path, err)
+			return nil, i18n.Errorf("err.check_config", err, path)
 		}
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-			return nil, fmt.Errorf("创建配置目录 %s 失败: %w", filepath.Dir(path), err)
+			return nil, i18n.Errorf("err.create_config_dir", err, filepath.Dir(path))
 		}
-		if err := os.WriteFile(path, []byte(defaultConfigTemplate), 0o644); err != nil {
-			return nil, fmt.Errorf("生成默认配置 %s 失败: %w", path, err)
+		if err := os.WriteFile(path, []byte(defaultConfigTemplate()), 0o644); err != nil {
+			return nil, i18n.Errorf("err.write_config", err, path)
 		}
 		return nil, ErrCreated
 	}
@@ -141,17 +198,17 @@ func load(path, base string) (*Config, error) {
 	var cfg Config
 	md, err := toml.DecodeFile(path, &cfg)
 	if err != nil {
-		return nil, fmt.Errorf("解析配置文件 %s 失败: %w", path, err)
+		return nil, i18n.Errorf("err.parse_config", err, path)
 	}
 	if undecoded := md.Undecoded(); len(undecoded) > 0 {
 		keys := make([]string, 0, len(undecoded))
 		for _, key := range undecoded {
 			keys = append(keys, key.String())
 		}
-		return nil, fmt.Errorf("配置文件 %s 存在无法识别的键（请检查拼写）: %s", path, strings.Join(keys, ", "))
+		return nil, i18n.Error("err.unknown_config_keys", path, strings.Join(keys, ", "))
 	}
 	if err := cfg.validate(); err != nil {
-		return nil, fmt.Errorf("配置文件 %s 校验失败: %w", path, err)
+		return nil, fmt.Errorf("%s: %w", i18n.T("err.validate_config", path), err)
 	}
 	cfg.resolvePaths(base)
 	return &cfg, nil
@@ -178,25 +235,25 @@ func resolvePath(base, path string) string {
 
 func (c *Config) validate() error {
 	if strings.TrimSpace(c.Download.Dir) == "" {
-		return errors.New("download.dir 不能为空")
+		return i18n.Error("err.validate.dir_empty")
 	}
 	if c.Download.RateLimitKB < 0 {
-		return errors.New("download.rate_limit_kb 不能为负数")
+		return i18n.Error("err.validate.rate_negative")
 	}
 	if c.Network.ListenPort < 0 || c.Network.ListenPort > 65535 {
-		return errors.New("network.listen_port 必须在 0..65535 之间")
+		return i18n.Error("err.validate.port")
 	}
 	if c.Network.MaxPeers <= 0 {
-		return errors.New("network.max_peers 必须大于 0")
+		return i18n.Error("err.validate.peers")
 	}
 	if c.Network.MagnetTimeoutSec <= 0 {
-		return errors.New("network.magnet_timeout_sec 必须大于 0")
+		return i18n.Error("err.validate.timeout")
 	}
 	if strings.TrimSpace(c.Storage.StateDB) == "" {
-		return errors.New("storage.state_db 不能为空")
+		return i18n.Error("err.validate.state_db")
 	}
 	if strings.TrimSpace(c.Storage.CompletionDir) == "" {
-		return errors.New("storage.completion_dir 不能为空")
+		return i18n.Error("err.validate.completion_dir")
 	}
 	return nil
 }

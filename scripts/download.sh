@@ -16,7 +16,7 @@ if [[ "$host_os" == "windows" ]]; then
   bin_suffix=".exe"
 fi
 
-default_bin="runtimes/bin/magdown${bin_suffix}"
+default_bin="runtimes/bin/mago${bin_suffix}"
 bin="${MAGDOWN_BIN:-$default_bin}"
 
 usage() {
@@ -35,7 +35,7 @@ usage() {
 
 说明：
   <infohash> 支持唯一前缀。下载文件、状态库和完成度记录都在 runtimes/ 下。
-  若二进制不存在，请先执行 scripts/dev.sh build。
+  默认调用 runtimes/bin/mago[.exe]；若二进制不存在，请先执行 scripts/dev.sh build。
 EOF
 }
 

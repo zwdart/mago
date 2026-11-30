@@ -3,11 +3,13 @@ package downloader
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,23 +22,45 @@ import (
 
 	"mago/internal/config"
 	"mago/internal/format"
+	"mago/internal/i18n"
 	"mago/internal/store"
 )
 
 const rateLimitBurst = 1024 * 1024 // 限速 burst 固定为 1 MB（来自规划要求）
 
+// FileEntry 是供 UI 展示的一个可选文件。Index 对应 torrent.Files() 的下标。
+type FileEntry struct {
+	Index  int
+	Path   string
+	Length int64
+}
+
 type trackedTorrent struct {
-	task    store.Task
-	t       *torrent.Torrent
-	mu      sync.Mutex
-	gotInfo bool
-	failed  bool
+	task      store.Task
+	t         *torrent.Torrent
+	ctx       context.Context
+	cancel    context.CancelFunc
+	mu        sync.Mutex
+	gotInfo   bool
+	failed    bool
+	finished  bool   // 已完成，后续 tick 不再重复上报进度日志
+	pending   bool   // 元数据已就绪，等待用户选择文件
+	selection string // 用户选择的文件索引 JSON；空表示全部
 
 	// TorrentStats 没有直接的 DownloadRate 字段，
 	// 用每秒 UsefulData 字节增量计算瞬时下载速率。
 	lastBytes int64
 	lastTime  time.Time
 	rate      float64
+}
+
+// Observer 接收下载过程中的事件。UI 用它把后台状态送回主线程。
+type Observer struct {
+	OnTask     func(store.Task)
+	OnLog      func(string)
+	OnFiles    func(infohash, name string, files []FileEntry)
+	OnComplete func(infohash, name string)
+	OnError    func(infohash, message string)
 }
 
 // Session 表示一次下载会话：一个 BT 客户端 + 一组下载任务。
@@ -46,6 +70,7 @@ type Session struct {
 	client     *torrent.Client
 	completion storage.PieceCompletion
 	ctx        context.Context
+	observer   Observer
 
 	mu       sync.Mutex
 	running  []*trackedTorrent
@@ -55,7 +80,7 @@ type Session struct {
 // New 按 TOML 配置组装 BT 客户端。
 func New(ctx context.Context, cfg *config.Config, st *store.Store) (*Session, error) {
 	if err := os.MkdirAll(cfg.Download.Dir, 0o755); err != nil {
-		return nil, fmt.Errorf("创建下载目录 %s 失败: %w", cfg.Download.Dir, err)
+		return nil, i18n.Errorf("err.create_download_dir", err, cfg.Download.Dir)
 	}
 
 	// anacrolix/torrent 的 NewSqlitePieceCompletion 带 cgo build tag，
@@ -63,7 +88,7 @@ func New(ctx context.Context, cfg *config.Config, st *store.Store) (*Session, er
 	// 其 Close 方法会先把缓冲的变更刷写到底层存储，保证正常退出后能续传。
 	completion, err := storage.NewBoltPieceCompletion(cfg.Storage.CompletionDir)
 	if err != nil {
-		return nil, fmt.Errorf("初始化 piece 完成度存储 %s 失败: %w", cfg.Storage.CompletionDir, err)
+		return nil, i18n.Errorf("err.init_completion", err, cfg.Storage.CompletionDir)
 	}
 
 	tc := torrent.NewDefaultClientConfig()
@@ -86,7 +111,7 @@ func New(ctx context.Context, cfg *config.Config, st *store.Store) (*Session, er
 	client, err := torrent.NewClient(tc)
 	if err != nil {
 		completion.Close()
-		return nil, fmt.Errorf("创建 BT 客户端失败: %w", err)
+		return nil, i18n.Errorf("err.create_client", err)
 	}
 	return &Session{
 		cfg:        cfg,
@@ -97,35 +122,145 @@ func New(ctx context.Context, cfg *config.Config, st *store.Store) (*Session, er
 	}, nil
 }
 
+// SetObserver 注册事件回调；UI 用它刷新列表和发送通知。
+func (s *Session) SetObserver(o Observer) {
+	s.observer = o
+}
+
+// Add 把一个任务加入当前会话，元数据就绪后按已保存的选择（默认全部）开始下载。
+// 重复 infohash 会被忽略。
+func (s *Session) Add(task store.Task) error {
+	if s.Has(task.InfoHash) {
+		return nil
+	}
+	return s.addTaskOpts(task, false)
+}
+
+// AddPending 添加一个任务但暂不下载：元数据就绪后通过 Observer.OnFiles
+// 把文件列表交给 UI，等用户确认后再调用 StartSelected。
+func (s *Session) AddPending(task store.Task) error {
+	if s.Has(task.InfoHash) {
+		return nil
+	}
+	return s.addTaskOpts(task, true)
+}
+
+// Has 返回任务是否已在当前会话中。
+func (s *Session) Has(infohash string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, tr := range s.running {
+		if strings.EqualFold(tr.task.InfoHash, infohash) {
+			return true
+		}
+	}
+	return false
+}
+
+// Remove 把任务从当前会话中移除，不动数据库和已下载文件。
+func (s *Session) Remove(infohash string) {
+	s.mu.Lock()
+	var target *trackedTorrent
+	kept := s.running[:0]
+	for _, tr := range s.running {
+		if strings.EqualFold(tr.task.InfoHash, infohash) {
+			target = tr
+			continue
+		}
+		kept = append(kept, tr)
+	}
+	s.running = kept
+	s.mu.Unlock()
+	if target == nil {
+		return
+	}
+	if target.cancel != nil {
+		target.cancel()
+	}
+	if target.t != nil {
+		target.t.Drop()
+	}
+}
+
+func (s *Session) emitTask(t store.Task) {
+	if s.observer.OnTask != nil {
+		s.observer.OnTask(t)
+	}
+}
+
+func (s *Session) emitLog(msg string) {
+	log.Print(msg)
+	if s.observer.OnLog != nil {
+		s.observer.OnLog(msg)
+	}
+}
+
+func (s *Session) emitFiles(infohash, name string, files []FileEntry) {
+	if s.observer.OnFiles != nil {
+		s.observer.OnFiles(infohash, name, files)
+	}
+}
+
+func (s *Session) emitError(infohash, message string) {
+	if s.observer.OnError != nil {
+		s.observer.OnError(infohash, message)
+	}
+}
+
 // Close 关闭 BT 客户端并刷写 piece 完成度记录。
 func (s *Session) Close() {
+	s.mu.Lock()
+	for _, tr := range s.running {
+		if tr.cancel != nil {
+			tr.cancel()
+		}
+	}
+	s.mu.Unlock()
 	if s.client != nil {
 		for _, err := range s.client.Close() {
 			if err != nil {
-				log.Printf("关闭 BT 客户端时出错: %v", err)
+				log.Print(i18n.T("log.close_client_fail", err))
 			}
 		}
 	}
 	if s.completion != nil {
 		if err := s.completion.Close(); err != nil {
-			log.Printf("关闭 piece 完成度存储时出错: %v", err)
+			log.Print(i18n.T("log.close_completion_fail", err))
 		}
 	}
 }
 
-// Run 启动所有 downloading 状态的任务，并每秒输出进度直到全部结束或收到退出信号。
+// Run 启动所有 downloading 状态的任务，并在全部结束或收到退出信号后返回。
 func (s *Session) Run(ctx context.Context) error {
+	return s.run(ctx, false)
+}
+
+// RunUI 供桌面界面使用：任务全部结束后仍保持会话，等待用户添加新任务。
+func (s *Session) RunUI(ctx context.Context) error {
+	return s.run(ctx, true)
+}
+
+func (s *Session) run(ctx context.Context, keepAlive bool) error {
 	tasks, err := s.store.ListByStatus(store.StatusDownloading)
 	if err != nil {
 		return err
 	}
 	if len(tasks) == 0 {
-		fmt.Println("没有需要下载或恢复的任务。")
-		return nil
-	}
-	fmt.Printf("启动 %d 个下载任务（Ctrl+C 退出，已完成 piece 会在下次启动时自动跳过）\n", len(tasks))
-	for _, task := range tasks {
-		s.addTask(task)
+		msg := i18n.T("log.no_tasks")
+		fmt.Println(msg)
+		s.emitLog(msg)
+		if !keepAlive {
+			return nil
+		}
+	} else {
+		msg := i18n.T("log.start_tasks", len(tasks))
+		fmt.Println(msg)
+		s.emitLog(msg)
+		for _, task := range tasks {
+			if err := s.addTask(task); err != nil {
+				s.emitError(task.InfoHash, err.Error())
+			}
+		}
 	}
 
 	completed := make(map[string]bool)
@@ -135,7 +270,9 @@ func (s *Session) Run(ctx context.Context) error {
 	for {
 		select {
 		case <-ctx.Done():
-			log.Println("收到退出信号：任务状态保持 downloading，下次运行将自动续传。")
+			msg := i18n.T("log.exit_signal")
+			log.Println(msg)
+			s.emitLog(msg)
 			return nil
 		case <-ticker.C:
 			s.mu.Lock()
@@ -144,19 +281,14 @@ func (s *Session) Run(ctx context.Context) error {
 
 			for _, tr := range snapshot {
 				tr.mu.Lock()
-				failed, gotInfo := tr.failed, tr.gotInfo
+				failed, gotInfo, finished, pending := tr.failed, tr.gotInfo, tr.finished, tr.pending
 				tr.mu.Unlock()
-				if failed || !gotInfo {
+				if failed || !gotInfo || finished || pending {
 					continue
 				}
 
 				stats := tr.t.Stats()
-				length := tr.t.Length()
-				downloaded := length - tr.t.BytesMissing()
-				progress := 0.0
-				if length > 0 {
-					progress = float64(downloaded) / float64(length) * 100
-				}
+				length, downloaded, progress, selectedComplete := selectedStats(tr)
 				now := time.Now()
 				bytesNow := stats.BytesReadUsefulData.Int64()
 				if !tr.lastTime.IsZero() {
@@ -167,46 +299,78 @@ func (s *Session) Run(ctx context.Context) error {
 				tr.lastBytes, tr.lastTime = bytesNow, now
 
 				short := format.ShortHash(tr.task.InfoHash)
-				log.Printf("[%s] 进度 %.2f%% (%s/%s) | 下载速度 %s/s | 活跃 peer %d",
-					short, progress, format.HumanBytes(downloaded), format.HumanBytes(length),
+				msg := i18n.T("log.progress", short, progress,
+					format.HumanBytes(downloaded), format.HumanBytes(length),
 					format.HumanBytes(int64(tr.rate)), stats.ActivePeers)
+				s.emitLog(msg)
 				if err := s.store.UpdateProgress(tr.task.InfoHash, tr.t.Name(), length, downloaded,
 					progress, tr.rate, stats.ActivePeers, ""); err != nil {
-					log.Printf("保存任务 %s 进度失败: %v", short, err)
+					log.Print(i18n.T("log.save_progress_fail", short, err))
 				}
 
-				select {
-				case <-tr.t.Complete().On():
-					if !completed[tr.task.InfoHash] {
-						completed[tr.task.InfoHash] = true
-						if err := s.store.SetStatus(tr.task.InfoHash, store.StatusCompleted); err != nil {
-							log.Printf("标记任务 %s 完成失败: %v", short, err)
-						}
-						log.Printf("[%s] 下载完成: %s", short, tr.t.Name())
+				snapshotTask := tr.task
+				snapshotTask.Name = tr.t.Name()
+				snapshotTask.TotalBytes = length
+				snapshotTask.DownloadedBytes = downloaded
+				snapshotTask.Progress = progress
+				snapshotTask.DownloadRate = tr.rate
+				snapshotTask.ActivePeers = stats.ActivePeers
+				snapshotTask.Error = ""
+				s.emitTask(snapshotTask)
+
+				if selectedComplete && !completed[tr.task.InfoHash] {
+					completed[tr.task.InfoHash] = true
+					tr.mu.Lock()
+					tr.finished = true
+					tr.mu.Unlock()
+					if err := s.store.SetStatus(tr.task.InfoHash, store.StatusCompleted); err != nil {
+						log.Print(i18n.T("log.mark_complete_fail", short, err))
 					}
-				default:
+					msg := i18n.T("log.complete", short, tr.t.Name())
+					s.emitLog(msg)
+					if s.observer.OnComplete != nil {
+						s.observer.OnComplete(tr.task.InfoHash, tr.t.Name())
+					}
+					snapshotTask.Status = store.StatusCompleted
+					snapshotTask.Progress = 100
+					s.emitTask(snapshotTask)
 				}
 			}
-			if len(completed)+int(s.failures.Load()) >= len(tasks) {
+			if !keepAlive && len(completed)+int(s.failures.Load()) >= len(tasks) {
 				return nil
 			}
 		}
 	}
 }
 
-func (s *Session) addTask(task store.Task) {
+func (s *Session) addTask(task store.Task) error {
+	return s.addTaskOpts(task, false)
+}
+
+func (s *Session) addTaskOpts(task store.Task, pending bool) error {
 	t, err := s.client.AddMagnet(task.Magnet)
 	if err != nil {
-		log.Printf("[%s] 添加磁力失败: %v", format.ShortHash(task.InfoHash), err)
+		msg := i18n.T("log.add_magnet_fail", format.ShortHash(task.InfoHash), err)
+		log.Print(msg)
 		s.failures.Add(1)
 		_ = s.store.UpdateProgress(task.InfoHash, task.Name, 0, 0, 0, 0, 0, err.Error())
-		return
+		s.emitError(task.InfoHash, err.Error())
+		return err
 	}
-	tr := &trackedTorrent{task: task, t: t}
+	taskCtx, cancel := context.WithCancel(s.ctx)
+	tr := &trackedTorrent{
+		task:      task,
+		t:         t,
+		ctx:       taskCtx,
+		cancel:    cancel,
+		pending:   pending,
+		selection: task.Selection,
+	}
 	s.mu.Lock()
 	s.running = append(s.running, tr)
 	s.mu.Unlock()
 	go s.waitForInfo(tr)
+	return nil
 }
 
 func (s *Session) waitForInfo(tr *trackedTorrent) {
@@ -223,26 +387,216 @@ func (s *Session) waitForInfo(tr *trackedTorrent) {
 
 		tr.t.SetMaxEstablishedConns(s.cfg.Network.MaxPeers)
 		files := tr.t.Files()
-		log.Printf("[%s] 元数据已获取 | 总大小 %s | 文件数 %d | 名称: %s",
-			short, format.HumanBytes(tr.t.Length()), len(files), tr.t.Name())
+		s.emitLog(i18n.T("log.metadata", short, format.HumanBytes(tr.t.Length()),
+			len(files), tr.t.Name()))
+
+		var fileLines []string
+		entries := make([]FileEntry, 0, len(files))
 		for i, f := range files {
-			if i >= 20 {
-				log.Printf("[%s] ... 其余 %d 个文件不在列表中显示", short, len(files)-i)
+			entries = append(entries, FileEntry{Index: i, Path: f.Path(), Length: f.Length()})
+			if i >= 200 {
 				break
 			}
-			log.Printf("[%s] (%s) | 文件: %s", short, format.HumanBytes(f.Length()), f.Path())
+			fileLines = append(fileLines, f.Path())
+			if i < 20 {
+				s.emitLog(i18n.T("log.file_item", short, format.HumanBytes(f.Length()), f.Path()))
+			}
 		}
+		if len(files) > 20 {
+			s.emitLog(i18n.T("log.files_more", short, len(files)-20))
+		}
+		filesText := strings.Join(fileLines, "\n")
+		if err := s.store.UpdateFiles(tr.task.InfoHash, filesText); err != nil {
+			log.Print(i18n.T("log.save_files_fail", short, err))
+		}
+		tr.task.Files = filesText
+		tr.task.Name = tr.t.Name()
+		tr.task.TotalBytes = tr.t.Length()
+		s.emitTask(tr.task)
+
 		s.exportTorrent(tr)
-		tr.t.DownloadAll()
+
+		tr.mu.Lock()
+		pending := tr.pending
+		tr.mu.Unlock()
+		if pending {
+			s.emitLog(i18n.T("log.wait_selection", short, len(files)))
+			s.emitFiles(tr.task.InfoHash, tr.t.Name(), entries)
+		} else {
+			s.applySelection(tr)
+		}
 	case <-timer.C:
-		log.Printf("[%s] 等待磁力元数据超时（%v），本次跳过该任务", short, timeout)
+		msg := i18n.T("log.timeout", short, timeout)
+		s.emitLog(msg)
 		tr.mu.Lock()
 		tr.failed = true
 		tr.mu.Unlock()
 		s.failures.Add(1)
-		_ = s.store.UpdateProgress(tr.task.InfoHash, tr.task.Name, 0, 0, 0, 0, 0, "获取磁力元数据超时")
-	case <-s.ctx.Done():
+		errMsg := i18n.T("err.metadata_timeout")
+		_ = s.store.UpdateProgress(tr.task.InfoHash, tr.task.Name, 0, 0, 0, 0, 0, errMsg)
+		s.emitError(tr.task.InfoHash, errMsg)
+	case <-tr.ctx.Done():
 	}
+}
+
+func (s *Session) find(infohash string) *trackedTorrent {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, tr := range s.running {
+		if strings.EqualFold(tr.task.InfoHash, infohash) {
+			return tr
+		}
+	}
+	return nil
+}
+
+// Files 返回当前会话中某个任务的文件列表与已选中的文件下标。
+// 尚未获取元数据时会返回错误；selection 为空表示全部选中。
+func (s *Session) Files(infohash string) ([]FileEntry, []int, error) {
+	tr := s.find(infohash)
+	if tr == nil {
+		return nil, nil, i18n.Error("err.task_not_in_session")
+	}
+	tr.mu.Lock()
+	gotInfo, selection := tr.gotInfo, tr.selection
+	tr.mu.Unlock()
+	if !gotInfo {
+		return nil, nil, i18n.Error("err.metadata_not_ready")
+	}
+
+	files := tr.t.Files()
+	entries := make([]FileEntry, 0, len(files))
+	for i, f := range files {
+		entries = append(entries, FileEntry{Index: i, Path: f.Path(), Length: f.Length()})
+	}
+	want := wantedFiles(selection, len(files))
+	selected := make([]int, 0, len(want))
+	for i := range want {
+		selected = append(selected, i)
+	}
+	sort.Ints(selected)
+	return entries, selected, nil
+}
+
+// StartSelected 按用户勾选的文件开始（或调整）下载，并持久化选择。
+func (s *Session) StartSelected(infohash string, indexes []int) error {
+	tr := s.find(infohash)
+	if tr == nil {
+		return i18n.Error("err.task_not_in_session")
+	}
+	tr.mu.Lock()
+	if !tr.gotInfo {
+		tr.mu.Unlock()
+		return i18n.Error("err.metadata_not_ready")
+	}
+	files := tr.t.Files()
+	valid := make([]int, 0, len(indexes))
+	seen := make(map[int]bool, len(indexes))
+	for _, i := range indexes {
+		if i >= 0 && i < len(files) && !seen[i] {
+			seen[i] = true
+			valid = append(valid, i)
+		}
+	}
+	if len(valid) == 0 {
+		tr.mu.Unlock()
+		return i18n.Error("err.need_one_file")
+	}
+	selection := encodeSelection(valid)
+	tr.selection = selection
+	tr.pending = false
+	tr.mu.Unlock()
+
+	if err := s.store.UpdateSelection(infohash, selection); err != nil {
+		return err
+	}
+	s.applySelection(tr)
+	s.emitLog(i18n.T("log.start_selected", format.ShortHash(infohash), len(valid)))
+	return nil
+}
+
+func (s *Session) applySelection(tr *trackedTorrent) {
+	tr.mu.Lock()
+	selection := tr.selection
+	tr.mu.Unlock()
+
+	files := tr.t.Files()
+	want := wantedFiles(selection, len(files))
+	for i, f := range files {
+		if want[i] {
+			f.Download()
+		} else {
+			f.SetPriority(torrent.PiecePriorityNone)
+		}
+	}
+}
+
+func encodeSelection(indexes []int) string {
+	cp := append([]int(nil), indexes...)
+	sort.Ints(cp)
+	out := cp[:0]
+	for _, i := range cp {
+		if len(out) == 0 || i != out[len(out)-1] {
+			out = append(out, i)
+		}
+	}
+	data, _ := json.Marshal(out)
+	return string(data)
+}
+
+func decodeSelection(raw string) []int {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	var out []int
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return nil
+	}
+	return out
+}
+
+// wantedFiles 把持久化的选择展开成文件下标集合；空选择表示全部文件。
+func wantedFiles(selection string, count int) map[int]bool {
+	want := make(map[int]bool, count)
+	if strings.TrimSpace(selection) == "" {
+		for i := 0; i < count; i++ {
+			want[i] = true
+		}
+		return want
+	}
+	for _, i := range decodeSelection(selection) {
+		if i >= 0 && i < count {
+			want[i] = true
+		}
+	}
+	return want
+}
+
+// selectedStats 只统计用户选中的文件，避免部分下载时百分比永远到不了 100%。
+func selectedStats(tr *trackedTorrent) (total, downloaded int64, progress float64, complete bool) {
+	tr.mu.Lock()
+	selection := tr.selection
+	tr.mu.Unlock()
+
+	files := tr.t.Files()
+	want := wantedFiles(selection, len(files))
+	complete = len(want) > 0
+	for i, f := range files {
+		if !want[i] {
+			continue
+		}
+		total += f.Length()
+		done := f.BytesCompleted()
+		downloaded += done
+		if done < f.Length() {
+			complete = false
+		}
+	}
+	if total > 0 {
+		progress = float64(downloaded) / float64(total) * 100
+	}
+	return
 }
 
 // exportTorrent 在元数据就绪后导出 .torrent 文件。
@@ -255,41 +609,41 @@ func (s *Session) exportTorrent(tr *trackedTorrent) {
 	short := format.ShortHash(tr.task.InfoHash)
 	path, err := saveTorrentFile(s.cfg.Storage.TorrentDir, tr.task.InfoHash, &mi)
 	if err != nil {
-		log.Printf("[%s] 导出种子文件失败: %v", short, err)
+		log.Print(i18n.T("log.export_fail", short, err))
 		return
 	}
-	log.Printf("[%s] 种子文件已保存: %s", short, path)
+	log.Print(i18n.T("log.export_ok", short, path))
 }
 
 // saveTorrentFile 原子写入种子文件；同名文件已存在且非空时直接复用。
 func saveTorrentFile(dir, infoHash string, mi *metainfo.MetaInfo) (string, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return "", fmt.Errorf("创建种子目录 %s 失败: %w", dir, err)
+		return "", i18n.Errorf("err.save_torrent_dir", err, dir)
 	}
 	target := filepath.Join(dir, sanitizeFileName(infoHash)+".torrent")
 	if st, err := os.Stat(target); err == nil && st.Size() > 0 {
 		return target, nil
 	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return "", fmt.Errorf("检查种子文件 %s 失败: %w", target, err)
+		return "", i18n.Errorf("err.check_torrent", err, target)
 	}
 
 	tmp := target + ".tmp"
 	f, err := os.Create(tmp)
 	if err != nil {
-		return "", fmt.Errorf("创建临时种子文件 %s 失败: %w", tmp, err)
+		return "", i18n.Errorf("err.create_tmp_torrent", err, tmp)
 	}
 	if err := mi.Write(f); err != nil {
 		_ = f.Close()
 		_ = os.Remove(tmp)
-		return "", fmt.Errorf("写入种子文件 %s 失败: %w", tmp, err)
+		return "", i18n.Errorf("err.write_torrent", err, tmp)
 	}
 	if err := f.Close(); err != nil {
 		_ = os.Remove(tmp)
-		return "", fmt.Errorf("关闭种子文件 %s 失败: %w", tmp, err)
+		return "", i18n.Errorf("err.close_torrent", err, tmp)
 	}
 	if err := os.Rename(tmp, target); err != nil {
 		_ = os.Remove(tmp)
-		return "", fmt.Errorf("保存种子文件 %s 失败: %w", target, err)
+		return "", i18n.Errorf("err.save_torrent", err, target)
 	}
 	return target, nil
 }

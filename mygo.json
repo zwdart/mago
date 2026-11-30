@@ -1,0 +1,23 @@
+{
+  "name": "mago",
+  "identifier": "xin.dart.mago",
+  "slug": "mago",
+  "version": "0.1.0",
+  "out": "build",
+  "icon": "resources/icon.png",
+  "copyright": "© 2026 mago contributors",
+  "publisher": "mago contributors",
+  "updates": {
+    "publicKey": "wbqfYx8HV0LCPJx7V2K7N7mj+4QIaFkT90wrCFTAfn4=",
+    "github": "zwdart/mago"
+  },
+  "macos": {
+    "minimumSystemVersion": "12.0"
+  },
+  "linux": {
+    "comment": "本地优先的磁力下载客户端",
+    "categories": ["Network", "FileTransfer"],
+    "command": "mago",
+    "webview": false
+  }
+}

@@ -167,6 +167,9 @@ func TestOpenMigratesLegacySchema(t *testing.T) {
 	if got.AddCount != 1 {
 		t.Fatalf("迁移后的添加次数错误: %+v", got)
 	}
+	if got.Selection != "" {
+		t.Fatalf("旧库迁移后文件选择应为空（表示全部）: %+v", got)
+	}
 	if got.CompletedAt.IsZero() || !got.CompletedAt.Equal(time.Unix(2, 0)) {
 		t.Fatalf("旧库已完成任务的完成时间应从 updated_at 回填: %+v", got)
 	}
@@ -176,5 +179,72 @@ func TestOpenMigratesLegacySchema(t *testing.T) {
 	got, err = store.Get("abc")
 	if err != nil || !got.CompletedAt.Equal(time.Unix(2, 0)) {
 		t.Fatalf("重复标记完成不应覆盖首次完成时间: %+v, %v", got, err)
+	}
+}
+
+func TestUIHelpers(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	task := Task{InfoHash: "abc123", Magnet: "magnet:?xt=urn:btih:abc123&dn=release", Status: StatusDownloading, Name: "release"}
+	if err := store.Upsert(task); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpdateFiles(task.InfoHash, "release/file.bin\nrelease/readme.txt"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.Get(task.InfoHash)
+	if err != nil || got.Files == "" {
+		t.Fatalf("文件列表未保存: %+v, %v", got, err)
+	}
+	if err := store.UpdateSelection(task.InfoHash, "[1,3]"); err != nil {
+		t.Fatal(err)
+	}
+	got, err = store.Get(task.InfoHash)
+	if err != nil || got.Selection != "[1,3]" {
+		t.Fatalf("文件选择未保存: %+v, %v", got, err)
+	}
+
+	found, err := store.Search("readme")
+	if err != nil || len(found) != 1 {
+		t.Fatalf("文件列表搜索失败: %v, %v", found, err)
+	}
+	counts, err := store.Counts()
+	if err != nil || counts[StatusDownloading] != 1 {
+		t.Fatalf("任务统计失败: %v, %v", counts, err)
+	}
+
+	if err := store.SetSetting("appearance", "dark"); err != nil {
+		t.Fatal(err)
+	}
+	settings, err := store.Settings()
+	if err != nil || settings["appearance"] != "dark" {
+		t.Fatalf("设置持久化失败: %v, %v", settings, err)
+	}
+
+	for _, q := range []string{"one", "two", "three"} {
+		if err := store.AddSearch(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	searches, err := store.Searches()
+	if err != nil || len(searches) != 3 || searches[0] != "three" {
+		t.Fatalf("搜索历史顺序错误: %v, %v", searches, err)
+	}
+	if err := store.ClearSearches(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.Vacuum(); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Delete(task.InfoHash); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Get(task.InfoHash); !errors.Is(err, ErrTaskNotFound) {
+		t.Fatalf("删除后应查不到任务: %v", err)
 	}
 }

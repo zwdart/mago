@@ -1,0 +1,8 @@
+# mago 的发布脚本是 POSIX sh，会在 Windows 的 Git Bash 里通过
+# `sh scripts/release.sh --tag` 执行：保持 LF，避免 core.autocrlf=true
+# 检出后脚本带上 CR 而执行失败。工作流与配置同样统一 LF。
+*.sh   text eol=lf
+*.yml  text eol=lf
+*.yaml text eol=lf
+*.json text eol=lf
+*.md   text eol=lf

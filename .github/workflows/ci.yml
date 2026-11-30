@@ -1,0 +1,115 @@
+# mago 的持续集成：每次 push / PR 在三个系统上跑格式、静态检查、测试与构建；
+# 额外验证两个 CLI 入口（桌面统一入口 mago 与纯 CLI 的 magdown）、跨平台 CLI
+# 产物，以及 Linux 桌面安装包仍能打出。
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Format
+        shell: bash
+        run: |
+          set -eu
+          files=$(gofmt -l .)
+          if [ -n "$files" ]; then
+            printf 'gofmt wants to change:\n%s\n' "$files"
+            exit 1
+          fi
+      - name: Vet
+        run: go vet ./...
+      # -count=1 关掉测试结果缓存；i18n 的 key 完整性校验也在测试里。
+      - name: Test
+        run: go test ./... -count=1
+      - name: Build
+        run: go build ./...
+      - name: CLI smoke (both entrypoints, zh / en)
+        shell: bash
+        run: |
+          set -eu
+          out="$RUNNER_TEMP/mago-cli-smoke"
+          mkdir -p "$out"
+          ext=""
+          if [ "$RUNNER_OS" = "Windows" ]; then ext=".exe"; fi
+          go build -trimpath -o "$out/magdown$ext" ./cmd/magdown
+          go build -trimpath -o "$out/mago$ext" ./cmd/mago
+          # 两个入口的 help 都要能打印；list 会顺带验证配置生成、状态库与语言切换。
+          "$out/magdown$ext" help >/dev/null
+          "$out/mago$ext" help >/dev/null
+          rt="$RUNNER_TEMP/mago-smoke-runtimes"
+          MAGO_RUNTIMES="$rt" MAGO_LANG=zh-CN "$out/magdown$ext" list
+          MAGO_RUNTIMES="$rt" MAGO_LANG=en-US "$out/magdown$ext" list
+
+  cli:
+    name: Standalone CLI binaries
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      # mago 的 CLI 是纯 Go（modernc sqlite，无 cgo），可以在 Ubuntu 上
+      # 一次交叉编译出全部目标，提前发现平台相关代码（locale / 路径 / 托盘）的编译问题。
+      - name: Cross-build mago and magdown
+        shell: bash
+        run: |
+          set -eu
+          mkdir -p dist
+          version=$(python3 -c 'import json; print(json.load(open("mygo.json"))["version"])')
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
+            os=${target%/*}
+            arch=${target#*/}
+            ext=""
+            if [ "$os" = "windows" ]; then ext=".exe"; fi
+            for cmd in magdown mago; do
+              CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build \
+                -trimpath -ldflags="-s -w" \
+                -o "dist/${cmd}-${version}-${os}-${arch}${ext}" "./cmd/$cmd"
+            done
+          done
+          ls -l dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mago-cli
+          if-no-files-found: error
+          path: dist/*
+
+  package:
+    name: Package the Linux desktop app
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Package
+        run: go tool mygo build -platform linux/amd64
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mago-linux-amd64
+          if-no-files-found: error
+          path: |
+            build/*/*.deb
+            build/*/*.tar.gz
+            build/*/install.sh

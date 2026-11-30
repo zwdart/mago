@@ -1,0 +1,153 @@
+# 推送 v0.1.0 这样的标签时：校验版本 / 变更日志 / 签名密钥，创建草稿 Release，
+# 在三个系统上并行构建带 Ed25519 更新清单的桌面安装包，并额外上传 mago 的
+# 跨平台独立 CLI 压缩包。草稿由人工检查后发布，已安装的应用才会收到更新。
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write # 创建草稿 Release 并上传附件
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false # 发版任务不中断，重跑失败的 job 会复用同一草稿
+
+jobs:
+  draft-release:
+    name: Verify and create the draft release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      # mygo build 上传到 mygo.json 里 version 对应的 Release；
+      # 标签与版本不一致会发错版本，直接在这里拦住。
+      - name: Check the version
+        run: test "$GITHUB_REF_NAME" = "v$(jq -r .version mygo.json)"
+      # CHANGELOG.md 里该版本的段落既是 Release 说明，也会被写进
+      # update-*.json 清单，显示在应用的更新窗口里。
+      - name: Take the notes from the changelog
+        run: |
+          awk -v heading="## ${GITHUB_REF_NAME#v}" '
+            /^## / { inside = ($0 == heading); next }
+            inside
+          ' CHANGELOG.md | sed '/./,$!d' > "$RUNNER_TEMP/notes.md"
+          if [ ! -s "$RUNNER_TEMP/notes.md" ]; then
+            echo "CHANGELOG.md 缺少 '## ${GITHUB_REF_NAME#v}' 段落" >&2
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/notes.md"
+      # 标签可以指向未跑过 CI 的提交，发布前再完整验一次。
+      - name: Verify the tree
+        shell: bash
+        run: |
+          set -eu
+          files=$(gofmt -l .)
+          if [ -n "$files" ]; then
+            printf 'gofmt wants to change:\n%s\n' "$files"
+            exit 1
+          fi
+          go vet ./...
+          go test ./... -count=1
+      # mygo build 在密钥缺失时只会警告，结果会发出一个没有更新清单的
+      # Release；这里提前失败，避免发布后应用收不到更新。
+      - name: Check the signing secret
+        env:
+          MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
+        run: |
+          if [ -z "$MYGO_UPDATER_PRIVATE_KEY" ]; then
+            echo "缺少仓库 secret MYGO_UPDATER_PRIVATE_KEY（scripts/keygen.sh 生成的私钥）" >&2
+            exit 1
+          fi
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+              --draft --verify-tag --title "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md"
+          fi
+
+  build:
+    name: Desktop (${{ matrix.name }})
+    needs: draft-release
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macOS, os: macos-latest, platform: "darwin/arm64,darwin/amd64" }
+          - { name: Windows, os: ubuntu-latest, platform: "windows/amd64,windows/arm64" }
+          - { name: Linux, os: ubuntu-latest, platform: "linux/amd64,linux/arm64" }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      # MyGo 无需 cgo，Windows 与 Linux 的安装包都能在 Ubuntu 上交叉构建；
+      # Windows 安装包需要 NSIS，macOS 的 dmg / 签名只能在 macOS 上做。
+      - name: Install NSIS, for the Windows installers
+        if: matrix.name == 'Windows' && runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y nsis
+      - name: Check the signing secret
+        env:
+          MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
+        run: test -n "$MYGO_UPDATER_PRIVATE_KEY"
+      # MYGO_UPDATER_PRIVATE_KEY 签名更新包并生成 update-<platform>.json；
+      # -upload 把安装包、更新包与清单一起附到草稿 Release。
+      - name: Build and upload the desktop apps
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
+        run: go tool mygo build -platform "${{ matrix.platform }}" -upload
+
+  cli:
+    name: Standalone CLI archives
+    needs: draft-release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      # mago 同时分发命令行：每个平台一个压缩包，内含 mago / magdown
+      # 两个入口、README 与配置示例。桌面安装包由上面的 job 负责。
+      - name: Package the standalone CLI
+        shell: bash
+        run: |
+          set -eu
+          version=$(python3 -c 'import json; print(json.load(open("mygo.json"))["version"])')
+          mkdir -p dist
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
+            os=${target%/*}
+            arch=${target#*/}
+            name="mago-cli-${version}-${os}-${arch}"
+            stage="stage-$name"
+            mkdir -p "dist/$stage"
+            ext=""
+            if [ "$os" = "windows" ]; then ext=".exe"; fi
+            for cmd in magdown mago; do
+              CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build \
+                -trimpath -ldflags="-s -w" \
+                -o "dist/$stage/${cmd}${ext}" "./cmd/$cmd"
+            done
+            cp README.md config.toml.example "dist/$stage/"
+            if [ "$os" = "windows" ]; then
+              # 用标准库生成 zip，不依赖 runner 上是否装了 zip 命令。
+              (cd dist && python3 -m zipfile -c "${name}.zip" "$stage")
+            else
+              tar -C dist -czf "dist/${name}.tar.gz" "$stage"
+            fi
+            rm -rf "dist/$stage"
+          done
+          ls -l dist
+      - name: Upload to the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" dist/*.tar.gz dist/*.zip --repo "$GITHUB_REPOSITORY" --clobber
+
+# 草稿由人工检查后发布：sh scripts/release.sh --publish
+# 发布后应用内更新才会指向这个版本，更新源为 releases/latest/download/update-<platform>.json。
