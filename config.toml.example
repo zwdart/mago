@@ -1,0 +1,29 @@
+# 磁力下载客户端配置（magdown）
+# 修改后需重启程序生效；限速无法在运行中动态调整。
+# 相对路径均相对于 runtimes 目录（可执行文件位于 runtimes/bin 时）。
+
+[download]
+# 文件保存目录
+dir = "./downloads"
+# 下载限速（KB/s），0 表示不限速
+rate_limit_kb = 0
+
+[network]
+# BT 监听端口，0 表示随机
+listen_port = 42069
+# 是否启用上传（建议保持 true，有助于获取 peer）
+enable_upload = true
+# 最大连接 peer 数（对每个 torrent 生效）
+max_peers = 50
+# 等待磁力元数据的最长秒数，超时则放弃该任务
+magnet_timeout_sec = 120
+
+[storage]
+# 状态数据库路径（纯 Go SQLite）
+state_db = "./state/state.db"
+# piece 完成度持久化目录（断点续传关键，使用 BoltDB 后端，无 CGO）
+completion_dir = "./completion"
+# 元数据获取成功后是否导出 .torrent 种子文件
+save_torrent = true
+# 种子文件保存目录
+torrent_dir = "./torrents"

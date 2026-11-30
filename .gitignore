@@ -1,0 +1,25 @@
+# 运行时产物：可执行文件、配置、数据库、下载内容与断点续传记录
+runtimes/
+
+# 独立构建时可能留在项目根目录的二进制
+/magdown.exe
+/magdown
+
+# 数据库与完成度文件（若被放到其他位置）
+*.db
+*.db-shm
+*.db-wal
+*.bolt.db
+
+# Go 测试与构建产物
+*.test
+*.out
+
+# scripts/dev.sh package 生成的发布包
+/dist/
+
+# 编辑器与系统文件
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
