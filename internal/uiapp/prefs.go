@@ -32,16 +32,33 @@ type settings struct {
 }
 
 const (
-	layoutAll    = "all"
-	layoutSplit  = "split"
-	layoutDetail = "detail"
+	// layoutSideList 显示左侧导航 + 中间任务列表，是默认布局。
+	layoutSideList = "side_list"
+	// layoutListOnly 只显示中间任务列表。
+	layoutListOnly = "list"
+	// layoutAll 显示左侧导航 + 中间列表 + 右侧详情。
+	layoutAll = "all"
 )
+
+// layoutOptions 决定设置界面和「显示」菜单里的选项顺序。
+var layoutOptions = []string{layoutSideList, layoutListOnly, layoutAll}
+
+func layoutLabel(v string) string {
+	switch v {
+	case layoutSideList:
+		return tr("settings.layout_side_list")
+	case layoutListOnly:
+		return tr("settings.layout_center")
+	default:
+		return tr("settings.layout_three")
+	}
+}
 
 func defaultSettings() settings {
 	return settings{
 		Appearance:       "system",
 		Accent:           "blue",
-		Layout:           layoutAll,
+		Layout:           layoutSideList,
 		DetailSize:       15,
 		ShowTray:         true,
 		CloseToTray:      true,
@@ -68,8 +85,10 @@ func loadSettings(st *store.Store) settings {
 			out.Accent = v
 		}
 	}
-	switch v := all["layout"]; v {
-	case layoutAll, layoutSplit, layoutDetail:
+	// 布局改用 layoutMode 保存：旧版 layout 键的取值语义不同，且旧默认值
+	// 恰好是三栏，忽略它可以让新的默认布局对所有已有用户生效。
+	switch v := all["layoutMode"]; v {
+	case layoutSideList, layoutListOnly, layoutAll:
 		out.Layout = v
 	}
 	if v, err := strconv.Atoi(all["detailSize"]); err == nil && v >= 12 && v <= 24 {
@@ -105,7 +124,8 @@ func loadSettings(st *store.Store) settings {
 	if v, err := strconv.ParseInt(all["lastActivity"], 10, 64); err == nil {
 		out.lastActivity = v
 	}
-	out.ApplyAppearance()
+	// 主题切换需要 MyGo 主循环，由启动流程显式调用 ApplyAppearance；
+	// 这里保持纯读取，方便单测直接验证持久化逻辑。
 	return out
 }
 
@@ -113,7 +133,7 @@ func saveSettings(st *store.Store, v settings) error {
 	pairs := [][2]string{
 		{"appearance", v.Appearance},
 		{"accent", v.Accent},
-		{"layout", v.Layout},
+		{"layoutMode", v.Layout},
 		{"detailSize", strconv.Itoa(int(v.DetailSize))},
 		{"showTray", strconv.FormatBool(v.ShowTray)},
 		{"closeToTray", strconv.FormatBool(v.CloseToTray)},

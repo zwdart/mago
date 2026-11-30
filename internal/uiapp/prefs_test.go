@@ -56,3 +56,35 @@ func TestClipboardPrefsPersist(t *testing.T) {
 		t.Fatal("后台监听的开启状态无法读回")
 	}
 }
+
+// 新的默认布局是「左侧 + 中间」，且旧版 layout 键不能把它覆盖成三栏。
+func TestLayoutDefaults(t *testing.T) {
+	if defaultSettings().Layout != layoutSideList {
+		t.Fatalf("默认布局应为左侧 + 中间，实际为 %q", defaultSettings().Layout)
+	}
+}
+
+func TestLayoutModePersist(t *testing.T) {
+	db := filepath.Join(t.TempDir(), "state", "state.db")
+	st, err := store.Open(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if err := st.SetSetting("layout", layoutAll); err != nil {
+		t.Fatal(err)
+	}
+	if got := loadSettings(st).Layout; got != layoutSideList {
+		t.Fatalf("旧 layout 键不应覆盖新默认布局，实际为 %q", got)
+	}
+
+	s := defaultSettings()
+	s.Layout = layoutListOnly
+	if err := saveSettings(st, s); err != nil {
+		t.Fatal(err)
+	}
+	if got := loadSettings(st).Layout; got != layoutListOnly {
+		t.Fatalf("布局偏好未能持久化读回，实际为 %q", got)
+	}
+}

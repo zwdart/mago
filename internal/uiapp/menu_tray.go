@@ -66,6 +66,14 @@ func (a *app) setMenu() {
 		mygo.Separator(),
 		{Label: tr("context.copy_magnet"), Click: run(a.copyMagnet)},
 	}
+	layoutSub := make([]*mygo.MenuItem, 0, len(layoutOptions))
+	for _, l := range layoutOptions {
+		l := l
+		layoutSub = append(layoutSub, &mygo.MenuItem{
+			Label: layoutLabel(l),
+			Click: run(func() { a.setLayout(l) }),
+		})
+	}
 	viewItems := []*mygo.MenuItem{
 		{Label: tr("scope.all"), Accelerator: "CmdOrCtrl+1", Click: run(func() { a.setScope(scopeAll) })},
 		{Label: tr("scope.downloading"), Accelerator: "CmdOrCtrl+2", Click: run(func() { a.setScope(scopeDownloading) })},
@@ -81,6 +89,8 @@ func (a *app) setMenu() {
 		mygo.Separator(),
 		{Label: tr("menu.increase_size"), Accelerator: "CmdOrCtrl+=", Click: run(func() { a.adjustDetailSize(1) })},
 		{Label: tr("menu.decrease_size"), Accelerator: "CmdOrCtrl+-", Click: run(func() { a.adjustDetailSize(-1) })},
+		mygo.Separator(),
+		{Label: tr("menu.layout"), Submenu: layoutSub},
 	}
 	windowItems := []*mygo.MenuItem{
 		{Role: mygo.RoleMinimize, Label: tr("menu.minimize")},

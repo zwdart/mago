@@ -32,15 +32,19 @@ func (a *app) view(c *ui.Context) {
 	ui.Column(c).Fill().Children(func() {
 		a.titleBar(c)
 		ui.Row(c).Grow(1).AlignItems(ui.Stretch).Children(func() {
-			if a.settings.Layout != layoutDetail {
-				if a.settings.Layout == layoutAll {
-					a.sidebarPane(c)
-					ui.Box(c).Width(1).FillHeight().Background(p.hairline)
-				}
-				a.listPane(c)
+			// 三种布局共用同一套栏位：左侧导航、中间列表、右侧详情。
+			// 详情栏隐藏时列表占满剩余宽度，避免右侧留白。
+			showSide := a.settings.Layout != layoutListOnly
+			showDetail := a.settings.Layout == layoutAll || a.detailOverlay
+			if showSide {
+				a.sidebarPane(c)
 				ui.Box(c).Width(1).FillHeight().Background(p.hairline)
 			}
-			a.detailPane(c)
+			a.listPane(c, !showDetail)
+			if showDetail {
+				ui.Box(c).Width(1).FillHeight().Background(p.hairline)
+				a.detailPane(c, a.detailOverlay)
+			}
 		})
 	})
 
@@ -85,6 +89,19 @@ func (a *app) openAdd() {
 	a.add.open = true
 	a.add.magnet = ""
 	a.add.err = ""
+}
+
+// setLayout 切换三种界面布局；临时详情浮层在切换后复位。
+func (a *app) setLayout(v string) {
+	switch v {
+	case layoutSideList, layoutListOnly, layoutAll:
+	default:
+		return
+	}
+	a.settings.Layout = v
+	a.detailOverlay = false
+	a.changed()
+	a.say(tr("toast.layout_changed", layoutLabel(v)))
 }
 
 func (a *app) adjustDetailSize(delta int) {
@@ -345,16 +362,61 @@ func (a *app) smartItem(c *ui.Context, kind string, icon *ui.SVG, label string, 
 	}
 }
 
-func (a *app) listPane(c *ui.Context) {
+func (a *app) listPane(c *ui.Context, flex bool) {
 	p := a.pal
-	ui.Column(c).Width(listWidth).Shrink(0).FillHeight().Background(p.list).Children(func() {
+	col := ui.Column(c).FillHeight().Background(p.list)
+	if flex {
+		// 没有详情栏时，列表撑满剩余宽度。
+		col.Grow(1).Shrink(1)
+	} else {
+		col.Width(listWidth).Shrink(0)
+	}
+	showSide := a.settings.Layout != layoutListOnly
+	showDetail := a.settings.Layout == layoutAll || a.detailOverlay
+	col.Children(func() {
 		ui.Column(c).Padding(18, 16, 10, 14).Gap(8).Children(func() {
+			// 隐藏左侧导航时，把搜索、视图切换、添加和设置搬到列表顶部，
+			// 保证「仅中间」布局仍然可用（Cmd/Ctrl+F 也能聚焦到这个输入框）。
+			if !showSide {
+				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+					ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Children(func() {
+						a.searchField(c)
+					})
+					scopes := []string{scopeAll, scopeDownloading, scopeCompleted, scopePaused, scopeToday}
+					labels := make([]string, len(scopes))
+					for i, s := range scopes {
+						labels[i] = scopeTitle(s)
+					}
+					chosen := scopeTitle(a.scope)
+					if a.scope == scopeSearch {
+						chosen = labels[0]
+					}
+					if ui.Select(c.Key("scope-picker"), &chosen, labels).Label(tr("list.scope")).Width(120).Changed() {
+						for i, label := range labels {
+							if label == chosen {
+								a.setScope(scopes[i])
+							}
+						}
+					}
+					if iconButton(c.Key("list-add"), iconPlus, 15, p.muted, tr("sidebar.add_magnet")).Clicked() {
+						a.openAdd()
+					}
+					if iconButton(c.Key("list-settings"), iconSettings, 15, p.muted, tr("sidebar.settings")).Clicked() {
+						a.openSettings()
+					}
+				})
+			}
 			ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
 				title := scopeTitle(a.scope)
 				if a.scope == scopeSearch {
 					title = tr("list.search_title", a.query)
 				}
 				ui.Text(c, title).FontSize(17).FontWeight(700).SingleLine().Grow(1)
+				if !showDetail {
+					if iconButton(c.Key("show-detail"), iconInfo, 15, p.muted, tr("detail.show_overlay")).Clicked() {
+						a.detailOverlay = true
+					}
+				}
 				if iconButton(c.Key("start-all"), iconPlay, 15, p.muted, tr("list.start_all")).Clicked() {
 					a.startAll()
 				}
@@ -521,7 +583,7 @@ func taskName(t store.Task) string {
 	return format.ShortHash(t.InfoHash)
 }
 
-func (a *app) detailPane(c *ui.Context) {
+func (a *app) detailPane(c *ui.Context, overlay bool) {
 	p := a.pal
 	ui.Column(c).Grow(1).Shrink(1).FillHeight().Background(p.bg).Children(func() {
 		task := a.currentTask()
@@ -540,6 +602,11 @@ func (a *app) detailPane(c *ui.Context) {
 				ui.Row(c).Gap(12).AlignItems(ui.Center).Children(func() {
 					ui.Icon(c, iconDotFor(task.Status)).Size(16, 16).TextColor(a.statusColor(task.Status))
 					ui.Text(c, taskName(*task)).FontSize(19).FontWeight(700).SingleLine().Grow(1)
+					if overlay {
+						if iconButton(c.Key("detail-close"), iconX, 15, p.muted, tr("detail.close_overlay")).Clicked() {
+							a.detailOverlay = false
+						}
+					}
 					if iconButton(c.Key("detail-copy"), iconCopy, 15, p.muted, tr("detail.copy_magnet")).Clicked() {
 						a.copyMagnet()
 					}

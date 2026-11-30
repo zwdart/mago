@@ -75,6 +75,8 @@ type app struct {
 	filePicker filePicker
 	pendingNew map[string]bool
 	toast      string
+	// detailOverlay 为 true 时，即使当前布局不含详情栏也临时显示右侧详情。
+	detailOverlay bool
 
 	clipPrompt       clipPrompt
 	clipPending      clipMagnet
@@ -134,6 +136,8 @@ func Run() error {
 		}
 		a.st = st
 		a.settings = loadSettings(st)
+		// 主题需要主循环就绪后应用；loadSettings 本身保持纯读取。
+		a.settings.ApplyAppearance()
 		// 桌面端保存的语言偏好优先于系统检测；MAGO_LANG 仍最高优先。
 		if a.settings.Language != "" {
 			i18n.Init(a.settings.Language)

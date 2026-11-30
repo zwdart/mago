@@ -128,21 +128,23 @@ func (a *app) settingsView(c *ui.Context) {
 				_ = sizes
 			})
 			row(tr("settings.layout"), tr("settings.layout_desc"), func() {
-				layouts := []string{layoutAll, layoutSplit, layoutDetail}
-				labels := []string{tr("settings.layout_three"), tr("settings.layout_split"), tr("settings.layout_detail")}
-				chosen := labels[0]
-				for i, layout := range layouts {
-					if layout == s.Layout {
+				labels := make([]string, len(layoutOptions))
+				chosen := ""
+				for i, v := range layoutOptions {
+					labels[i] = layoutLabel(v)
+					if v == s.Layout {
 						chosen = labels[i]
 					}
 				}
-				if ui.Select(c.Key("layout"), &chosen, labels).Label(tr("settings.layout")).Width(150).Changed() {
+				if chosen == "" {
+					chosen = labels[0]
+				}
+				if ui.Select(c.Key("layout"), &chosen, labels).Label(tr("settings.layout")).Width(180).Changed() {
 					for i, label := range labels {
 						if label == chosen {
-							s.Layout = layouts[i]
+							a.setLayout(layoutOptions[i])
 						}
 					}
-					a.changed()
 				}
 			})
 		})
