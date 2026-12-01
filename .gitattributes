@@ -1,8 +1,14 @@
-# mago 的发布脚本是 POSIX sh，会在 Windows 的 Git Bash 里通过
-# `sh scripts/release.sh --tag` 执行：保持 LF，避免 core.autocrlf=true
-# 检出后脚本带上 CR 而执行失败。工作流与配置同样统一 LF。
-*.sh   text eol=lf
-*.yml  text eol=lf
-*.yaml text eol=lf
-*.json text eol=lf
-*.md   text eol=lf
+# Windows runner 默认 core.autocrlf=true，未声明的 .go 会被检出成 CRLF，
+# 导致 CI 里的 gofmt -l 把全部源码判为需要格式化。所有文本统一 LF：
+# 既避免脚本在 Git Bash 里带 CR 执行失败，也避免格式检查误报。
+*.go       text eol=lf
+*.sh       text eol=lf
+*.yml      text eol=lf
+*.yaml     text eol=lf
+*.json     text eol=lf
+*.md       text eol=lf
+*.toml     text eol=lf
+*.example  text eol=lf
+go.mod     text eol=lf
+go.sum     text eol=lf
+.gitignore text eol=lf

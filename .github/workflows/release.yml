@@ -1,4 +1,4 @@
-# 推送 v0.1.0 这样的标签时：校验版本 / 变更日志 / 签名密钥，创建草稿 Release，
+# 推送 v<版本号> 这样的标签时：校验版本 / 变更日志 / 签名密钥，创建草稿 Release，
 # 在三个系统上并行构建带 Ed25519 更新清单的桌面安装包，并额外上传 mago 的
 # 跨平台独立 CLI 压缩包。草稿由人工检查后发布，已安装的应用才会收到更新。
 name: Release
@@ -26,7 +26,16 @@ jobs:
       # mygo build 上传到 mygo.json 里 version 对应的 Release；
       # 标签与版本不一致会发错版本，直接在这里拦住。
       - name: Check the version
-        run: test "$GITHUB_REF_NAME" = "v$(jq -r .version mygo.json)"
+        shell: bash
+        run: |
+          set -eu
+          version=$(python3 -c 'import json; print(json.load(open("mygo.json"))["version"])')
+          want="v$version"
+          if [ "$GITHUB_REF_NAME" != "$want" ]; then
+            echo "标签与版本不一致：GITHUB_REF_NAME='$GITHUB_REF_NAME'，mygo.json version='$version'（应为 '$want'）" >&2
+            echo "请重新打标签 $want 并推送，或把 mygo.json 的 version 改成与标签一致。" >&2
+            exit 1
+          fi
       # CHANGELOG.md 里该版本的段落既是 Release 说明，也会被写进
       # update-*.json 清单，显示在应用的更新窗口里。
       - name: Take the notes from the changelog
