@@ -4,23 +4,20 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
 
-func TestLoadGeneratesDefaultAndParses(t *testing.T) {
+func TestLoadUsesBuiltinDefaultsWhenMissing(t *testing.T) {
 	base := filepath.Join(t.TempDir(), "runtimes")
 	path := filepath.Join(base, "config", "config.toml")
-	if _, err := load(path, base); !errors.Is(err, ErrCreated) {
-		t.Fatalf("首次加载应返回 ErrCreated，得到 %v", err)
-	}
-	if _, err := os.Stat(path); err != nil {
-		t.Fatalf("默认配置文件未生成: %v", err)
-	}
-
 	cfg, err := load(path, base)
 	if err != nil {
-		t.Fatalf("解析默认配置失败: %v", err)
+		t.Fatalf("缺少配置文件时应使用内置默认值: %v", err)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Load 不应写入配置文件，得到 %v", err)
 	}
 	if cfg.Download.Dir != filepath.Join(base, "downloads") || cfg.Download.RateLimitKB != 0 {
 		t.Fatalf("download 配置解析错误: %+v", cfg.Download)
@@ -184,5 +181,113 @@ func TestDevModeFromEnvironment(t *testing.T) {
 	t.Setenv("MYGO_DEV", "1")
 	if !DevMode() {
 		t.Fatal("MYGO_DEV=1 应识别为开发模式")
+	}
+}
+
+func TestInitWritesTemplateAndKeepsExisting(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config", "config.toml")
+	if err := Init(path); !errors.Is(err, ErrCreated) {
+		t.Fatalf("Init 应返回 ErrCreated，得到 %v", err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("模板未生成: %v", err)
+	}
+	if err := os.WriteFile(path, []byte("# hand written\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := Init(path); err == nil || errors.Is(err, ErrCreated) {
+		t.Fatalf("已存在的配置不应被覆盖，得到 %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "hand written") {
+		t.Fatal("Init 覆盖了已有配置内容")
+	}
+}
+
+func TestGeneratedTemplateMatchesBuiltinDefaults(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.toml")
+	if err := Init(path); !errors.Is(err, ErrCreated) {
+		t.Fatalf("Init 失败: %v", err)
+	}
+	fromFile, err := load(path, dir)
+	if err != nil {
+		t.Fatalf("解析生成的模板失败: %v", err)
+	}
+	builtin, err := defaults(dir)
+	if err != nil {
+		t.Fatalf("内置默认值失败: %v", err)
+	}
+	if fromFile.Download != builtin.Download || fromFile.Network != builtin.Network {
+		t.Fatalf("模板与内置默认值不一致: file=%+v builtin=%+v", fromFile, builtin)
+	}
+	if fromFile.Storage.StateDB != builtin.Storage.StateDB ||
+		fromFile.Storage.CompletionDir != builtin.Storage.CompletionDir ||
+		fromFile.Storage.TorrentDir != builtin.Storage.TorrentDir ||
+		fromFile.SaveTorrentEnabled() != builtin.SaveTorrentEnabled() {
+		t.Fatalf("存储默认值不一致: file=%+v builtin=%+v", fromFile.Storage, builtin.Storage)
+	}
+}
+
+// TestResolveLocationsUsesUserDirsForInstalledExe 覆盖 Linux 安装包报
+// permission denied 的场景：可执行文件在只读的 /opt 下，不能往同级写文件。
+func TestResolveLocationsUsesUserDirsForInstalledExe(t *testing.T) {
+	root := t.TempDir()
+	exe := filepath.Join(root, "opt", "mago", "mago")
+	if err := os.MkdirAll(filepath.Dir(exe), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// 隔离真实用户目录，测试不污染本机配置。
+	switch runtime.GOOS {
+	case "windows":
+		t.Setenv("APPDATA", filepath.Join(root, "appdata"))
+		t.Setenv("LOCALAPPDATA", filepath.Join(root, "localappdata"))
+		t.Setenv("USERPROFILE", filepath.Join(root, "home"))
+	case "darwin":
+		t.Setenv("HOME", filepath.Join(root, "home"))
+	default:
+		t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "xdg-config"))
+		t.Setenv("XDG_DATA_HOME", filepath.Join(root, "xdg-data"))
+		t.Setenv("HOME", filepath.Join(root, "home"))
+	}
+	cfgPath, dataDir, err := resolveLocationsFrom(exe, "")
+	if err != nil {
+		t.Fatalf("解析安装路径失败: %v", err)
+	}
+	installDir := filepath.Dir(exe)
+	if strings.HasPrefix(cfgPath, installDir) || strings.HasPrefix(dataDir, installDir) {
+		t.Fatalf("只读安装目录不应被写入: config=%s data=%s", cfgPath, dataDir)
+	}
+	if filepath.Base(filepath.Dir(cfgPath)) != "mago" || filepath.Base(dataDir) != "mago" {
+		t.Fatalf("配置与数据应落在 mago 用户目录: config=%s data=%s", cfgPath, dataDir)
+	}
+}
+
+func TestResolveLocationsPrefersPortableTree(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "runtimes", "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	exe := filepath.Join(root, "runtimes", "bin", "mago")
+	cfgPath, dataDir, err := resolveLocationsFrom(exe, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfgPath != filepath.Join(root, "runtimes", "config", "config.toml") {
+		t.Fatalf("便携模式的配置路径错误: %s", cfgPath)
+	}
+	if dataDir != filepath.Join(root, "runtimes") {
+		t.Fatalf("便携模式的数据目录错误: %s", dataDir)
+	}
+	alt := filepath.Join(root, "alt")
+	cfgPath, dataDir, err = resolveLocationsFrom(exe, alt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfgPath != filepath.Join(alt, "config.toml") || dataDir != alt {
+		t.Fatalf("MAGO_RUNTIMES 应优先: config=%s data=%s", cfgPath, dataDir)
 	}
 }

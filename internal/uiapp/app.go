@@ -108,15 +108,8 @@ func Run() error {
 			mygo.App.Quit()
 			return
 		}
+		// 配置文件是可选的：不存在时 Load 直接返回内置默认值，不再写安装目录。
 		cfg, err := config.Load(configPath)
-		if errors.Is(err, config.ErrCreated) {
-			// 首次运行不再打断用户：用刚生成的默认配置直接进入界面，
-			// 同时在界面上提示配置文件的位置（稍后按最终语言生成本地化文案）。
-			cfg, err = config.Load(configPath)
-			if err == nil {
-				a.bootNotice = configPath
-			}
-		}
 		if err != nil {
 			mygo.Dialog.Error(tr("dialog.error.config"), err.Error())
 			mygo.App.Quit()

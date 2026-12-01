@@ -77,7 +77,7 @@ cd mago
 ./scripts/dev.sh build
 ```
 
-首次运行会生成 `runtimes/config/config.toml`。桌面界面会用默认配置直接进入（并在界面上提示文件位置），命令行则会提示修改后重试。
+配置文件是可选的：首次运行不写任何文件，直接用内置默认值启动，因此装在只读目录（如 `/opt`）里也能正常使用。需要自定义时执行 `mago config init` 生成模板（路径见「配置项」一节），改完重启生效。
 
 **启动界面：**
 
@@ -171,7 +171,15 @@ magnet 链接只含 infohash。程序通过 DHT / tracker 取回元数据后，�
 
 ## 配置项
 
-配置文件 `runtimes/config/config.toml`，相对路径基于 `runtimes/` 解析。
+配置文件**可选**：没有文件时直接用内置默认值，不会向安装目录写任何东西。需要自定义时用 `mago config init` 生成模板，`mago config` 查看实际路径。
+
+| 场景 | 配置文件 | 数据目录（下载 / 状态库 / 完成度 / 种子） |
+|------|----------|------------------------------------------|
+| 系统安装（deb / dmg / installer） | Linux `~/.config/mago/config.toml`；macOS `~/Library/Application Support/mago/config.toml`；Windows `%AppData%\mago\config.toml` | Linux `~/.local/share/mago/`；macOS `~/Library/Application Support/mago/`；Windows `%LOCALAPPDATA%\mago\` |
+| 源码 / 便携（存在 `runtimes/` 或 `mygo.json`） | `runtimes/config/config.toml` | `runtimes/` |
+| `MAGO_RUNTIMES` 指定 | 该目录下 `config/config.toml`（目录名为 `runtimes` 时）或 `config.toml` | 该目录 |
+
+配置与数据遵循 XDG 规范：设置了 `XDG_CONFIG_HOME` / `XDG_DATA_HOME` 时优先使用。相对路径统一基于**数据目录**解析。
 
 | 配置键 | 默认值 | 说明 |
 |--------|--------|------|
