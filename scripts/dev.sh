@@ -160,7 +160,7 @@ package() {
     go build "${build_flags[@]}" -o "$stage/mago${target_suffix}" ./cmd/mago
   GOOS="$target_os" GOARCH="$target_arch" CGO_ENABLED=0 \
     go build "${build_flags[@]}" -o "$stage/magdown${target_suffix}" ./cmd/magdown
-  cp README.md config.toml.example "$stage/"
+  cp README.md "$stage/"
 
   mkdir -p "$dist_dir"
   tar -czf "$archive" -C "$stage" .

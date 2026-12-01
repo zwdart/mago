@@ -150,6 +150,59 @@ func (a *app) settingsView(c *ui.Context) {
 		})
 
 		group(tr("settings.group.download"), func() {
+			row(tr("settings.download_dir"),
+				a.cfg.Download.Dir+"\n"+tr("settings.restart_hint"), func() {
+					if ui.Button(c.Key("choose-download-dir"), tr("settings.download_dir_choose")).Clicked() {
+						paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+							Parent:      a.settingsWin,
+							Title:       tr("settings.download_dir_choose"),
+							DefaultPath: a.cfg.Download.Dir,
+							Directory:   true,
+						})
+						if err == nil && len(paths) > 0 {
+							a.cfg.Download.Dir = paths[0]
+							a.saveDownloadPrefs()
+							a.changed()
+						}
+					}
+				})
+			row(tr("settings.rate_limit"), tr("settings.rate_limit_desc"), func() {
+				values := []int{0, 100, 256, 512, 1024, 2048, 4096}
+				labels := []string{tr("settings.rate_limit_unlimited")}
+				for _, v := range values[1:] {
+					labels = append(labels, fmt.Sprintf("%d KB/s", v))
+				}
+				chosen := labels[0]
+				for i, v := range values {
+					if v == a.cfg.Download.RateLimitKB {
+						chosen = labels[i]
+					}
+				}
+				if ui.Select(c.Key("rate-limit"), &chosen, labels).Label(tr("settings.rate_limit")).Width(150).Changed() {
+					for i, label := range labels {
+						if label == chosen {
+							a.cfg.Download.RateLimitKB = values[i]
+						}
+					}
+					a.saveDownloadPrefs()
+					a.changed()
+				}
+			})
+			row(tr("settings.enable_upload"), tr("settings.enable_upload_desc"), func() {
+				if ui.Switch(c.Key("enable-upload"), &a.cfg.Network.EnableUpload).
+					Label(tr("settings.enable_upload")).Changed() {
+					a.saveDownloadPrefs()
+					a.changed()
+				}
+			})
+			row(tr("settings.save_torrent"), tr("settings.save_torrent_desc"), func() {
+				on := a.cfg.SaveTorrentEnabled()
+				if ui.Switch(c.Key("save-torrent"), &on).Label(tr("settings.save_torrent")).Changed() {
+					a.cfg.Storage.SaveTorrent = &on
+					a.saveDownloadPrefs()
+					a.changed()
+				}
+			})
 			row(tr("settings.clipboard_prompt"), tr("settings.clipboard_prompt_desc"), func() {
 				if ui.Switch(c.Key("clipboard-prompt"), &s.WatchClipboard).Label(tr("settings.clipboard_prompt")).Changed() {
 					a.changed()

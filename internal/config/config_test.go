@@ -1,7 +1,6 @@
 package config
 
 import (
-	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -9,88 +8,95 @@ import (
 	"testing"
 )
 
-func TestLoadUsesBuiltinDefaultsWhenMissing(t *testing.T) {
+func TestDefaultConfigPaths(t *testing.T) {
 	base := filepath.Join(t.TempDir(), "runtimes")
-	path := filepath.Join(base, "config", "config.toml")
-	cfg, err := load(path, base)
-	if err != nil {
-		t.Fatalf("缺少配置文件时应使用内置默认值: %v", err)
-	}
-	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("Load 不应写入配置文件，得到 %v", err)
-	}
+	cfg := Default(base)
 	if cfg.Download.Dir != filepath.Join(base, "downloads") || cfg.Download.RateLimitKB != 0 {
-		t.Fatalf("download 配置解析错误: %+v", cfg.Download)
+		t.Fatalf("download 默认值错误: %+v", cfg.Download)
 	}
-	if cfg.Network.ListenPort != 42069 || !cfg.Network.EnableUpload || cfg.Network.MaxPeers != 50 {
-		t.Fatalf("network 配置解析错误: %+v", cfg.Network)
+	if cfg.Network.ListenPort != 42069 || !cfg.Network.EnableUpload ||
+		cfg.Network.MaxPeers != 50 || cfg.Network.MagnetTimeoutSec != 120 {
+		t.Fatalf("network 默认值错误: %+v", cfg.Network)
 	}
 	if cfg.Storage.StateDB != filepath.Join(base, "state", "state.db") ||
 		cfg.Storage.CompletionDir != filepath.Join(base, "completion") ||
 		cfg.Storage.TorrentDir != filepath.Join(base, "torrents") {
-		t.Fatalf("storage 配置解析错误: %+v", cfg.Storage)
+		t.Fatalf("storage 默认值错误: %+v", cfg.Storage)
+	}
+	if cfg.Storage.StateDB != StateDB(base) {
+		t.Fatal("状态库路径应与 StateDB 一致")
 	}
 	if !cfg.SaveTorrentEnabled() {
 		t.Fatal("默认应导出 .torrent 文件")
 	}
 }
 
-func TestLoadLegacyConfigDefaultsTorrentExport(t *testing.T) {
+func TestFromSettingsOverridesDefaults(t *testing.T) {
 	base := t.TempDir()
-	path := filepath.Join(base, "config.toml")
-	legacy := strings.Replace(defaultConfigTemplate(), "save_torrent = true\n", "", 1)
-	legacy = strings.Replace(legacy, "torrent_dir = \"./torrents\"\n", "", 1)
-	if err := os.WriteFile(path, []byte(legacy), 0o644); err != nil {
-		t.Fatal(err)
+	cfg := FromSettings(map[string]string{
+		KeyDownloadDir:   filepath.Join(base, "my-downloads"),
+		KeyRateLimitKB:   "512",
+		KeyListenPort:    "6881",
+		KeyEnableUpload:  "false",
+		KeyMaxPeers:      "120",
+		KeyMagnetTimeout: "300",
+		KeySaveTorrent:   "false",
+		KeyTorrentDir:    "./seeds",
+	}, base)
+	if cfg.Download.Dir != filepath.Join(base, "my-downloads") || cfg.Download.RateLimitKB != 512 {
+		t.Fatalf("下载设置未覆盖: %+v", cfg.Download)
 	}
-	cfg, err := load(path, base)
-	if err != nil {
-		t.Fatalf("旧配置应仍可加载: %v", err)
-	}
-	if !cfg.SaveTorrentEnabled() || cfg.Storage.TorrentDir != filepath.Join(base, "torrents") {
-		t.Fatalf("旧配置的种子导出默认值错误: %+v", cfg.Storage)
-	}
-}
-
-func TestLoadHonorsDisabledTorrentExport(t *testing.T) {
-	base := t.TempDir()
-	path := filepath.Join(base, "config.toml")
-	off := strings.Replace(defaultConfigTemplate(), "save_torrent = true", "save_torrent = false", 1)
-	if err := os.WriteFile(path, []byte(off), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	cfg, err := load(path, base)
-	if err != nil {
-		t.Fatalf("显式关闭导出应可加载: %v", err)
+	if cfg.Network.ListenPort != 6881 || cfg.Network.EnableUpload ||
+		cfg.Network.MaxPeers != 120 || cfg.Network.MagnetTimeoutSec != 300 {
+		t.Fatalf("网络设置未覆盖: %+v", cfg.Network)
 	}
 	if cfg.SaveTorrentEnabled() {
-		t.Fatal("save_torrent = false 应关闭导出")
+		t.Fatal("saveTorrent=false 未生效")
+	}
+	if cfg.Storage.TorrentDir != filepath.Join(base, "seeds") {
+		t.Fatalf("种子目录未覆盖: %s", cfg.Storage.TorrentDir)
 	}
 }
 
-func TestLoadRejectsUnknownKey(t *testing.T) {
+func TestFromSettingsRejectsInvalidValues(t *testing.T) {
 	base := t.TempDir()
-	path := filepath.Join(base, "config.toml")
-	typo := strings.Replace(defaultConfigTemplate(), "rate_limit_kb = 0", "rate_limit_kbs = 0", 1)
-	if err := os.WriteFile(path, []byte(typo), 0o644); err != nil {
-		t.Fatal(err)
+	cfg := FromSettings(map[string]string{
+		KeyDownloadDir:   "   ",
+		KeyRateLimitKB:   "-1",
+		KeyListenPort:    "70000",
+		KeyEnableUpload:  "maybe",
+		KeyMaxPeers:      "0",
+		KeyMagnetTimeout: "abc",
+		KeySaveTorrent:   "nope",
+		KeyTorrentDir:    "",
+	}, base)
+	def := Default(base)
+	if cfg.Download != def.Download || cfg.Network != def.Network {
+		t.Fatalf("非法值应回退默认: got=%+v/%+v want=%+v/%+v",
+			cfg.Download, cfg.Network, def.Download, def.Network)
 	}
-	_, err := load(path, base)
-	if err == nil || !strings.Contains(err.Error(), "rate_limit_kbs") {
-		t.Fatalf("拼写错误的键应导致解析失败，得到 %v", err)
+	if cfg.Storage.TorrentDir != def.Storage.TorrentDir || !cfg.SaveTorrentEnabled() {
+		t.Fatal("存储项也应回退默认")
 	}
 }
 
-func TestLoadRejectsInvalidValues(t *testing.T) {
+func TestToSettingsRoundTrip(t *testing.T) {
 	base := t.TempDir()
-	path := filepath.Join(base, "config.toml")
-	bad := strings.Replace(defaultConfigTemplate(), "max_peers = 50", "max_peers = 0", 1)
-	if err := os.WriteFile(path, []byte(bad), 0o644); err != nil {
-		t.Fatal(err)
+	cfg := Default(base)
+	cfg.Download.Dir = filepath.Join(base, "custom")
+	cfg.Download.RateLimitKB = 256
+	cfg.Network.EnableUpload = false
+	off := false
+	cfg.Storage.SaveTorrent = &off
+
+	got := FromSettings(cfg.ToSettings(), base)
+	if got.Download != cfg.Download || got.Network != cfg.Network {
+		t.Fatalf("往返后配置不一致: got=%+v/%+v want=%+v/%+v",
+			got.Download, got.Network, cfg.Download, cfg.Network)
 	}
-	_, err := load(path, base)
-	if err == nil || !strings.Contains(err.Error(), "max_peers") {
-		t.Fatalf("非法 max_peers 应导致校验失败，得到 %v", err)
+	if got.Storage.TorrentDir != cfg.Storage.TorrentDir ||
+		got.SaveTorrentEnabled() != cfg.SaveTorrentEnabled() {
+		t.Fatalf("往返后存储项不一致: %+v", got.Storage)
 	}
 }
 
@@ -129,7 +135,7 @@ func TestBaseDirFromStandaloneExe(t *testing.T) {
 	}
 	exe := filepath.Join(dir, "mago.exe")
 	if got := baseDirFrom(exe); got != dir {
-		t.Fatalf("独立部署应定位到可执行文件同级 %s，得到 %s", dir, got)
+		t.Fatalf("找不到便携树时应退化为可执行文件同级 %s，得到 %s", dir, got)
 	}
 }
 
@@ -184,56 +190,8 @@ func TestDevModeFromEnvironment(t *testing.T) {
 	}
 }
 
-func TestInitWritesTemplateAndKeepsExisting(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "config", "config.toml")
-	if err := Init(path); !errors.Is(err, ErrCreated) {
-		t.Fatalf("Init 应返回 ErrCreated，得到 %v", err)
-	}
-	if _, err := os.Stat(path); err != nil {
-		t.Fatalf("模板未生成: %v", err)
-	}
-	if err := os.WriteFile(path, []byte("# hand written\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := Init(path); err == nil || errors.Is(err, ErrCreated) {
-		t.Fatalf("已存在的配置不应被覆盖，得到 %v", err)
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(data), "hand written") {
-		t.Fatal("Init 覆盖了已有配置内容")
-	}
-}
-
-func TestGeneratedTemplateMatchesBuiltinDefaults(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "config.toml")
-	if err := Init(path); !errors.Is(err, ErrCreated) {
-		t.Fatalf("Init 失败: %v", err)
-	}
-	fromFile, err := load(path, dir)
-	if err != nil {
-		t.Fatalf("解析生成的模板失败: %v", err)
-	}
-	builtin, err := defaults(dir)
-	if err != nil {
-		t.Fatalf("内置默认值失败: %v", err)
-	}
-	if fromFile.Download != builtin.Download || fromFile.Network != builtin.Network {
-		t.Fatalf("模板与内置默认值不一致: file=%+v builtin=%+v", fromFile, builtin)
-	}
-	if fromFile.Storage.StateDB != builtin.Storage.StateDB ||
-		fromFile.Storage.CompletionDir != builtin.Storage.CompletionDir ||
-		fromFile.Storage.TorrentDir != builtin.Storage.TorrentDir ||
-		fromFile.SaveTorrentEnabled() != builtin.SaveTorrentEnabled() {
-		t.Fatalf("存储默认值不一致: file=%+v builtin=%+v", fromFile.Storage, builtin.Storage)
-	}
-}
-
 // TestResolveLocationsUsesUserDirsForInstalledExe 覆盖 Linux 安装包报
-// permission denied 的场景：可执行文件在只读的 /opt 下，不能往同级写文件。
+// permission denied 的场景：可执行文件在只读的 /opt 下，数据必须落到用户目录。
 func TestResolveLocationsUsesUserDirsForInstalledExe(t *testing.T) {
 	root := t.TempDir()
 	exe := filepath.Join(root, "opt", "mago", "mago")
@@ -249,20 +207,19 @@ func TestResolveLocationsUsesUserDirsForInstalledExe(t *testing.T) {
 	case "darwin":
 		t.Setenv("HOME", filepath.Join(root, "home"))
 	default:
-		t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "xdg-config"))
 		t.Setenv("XDG_DATA_HOME", filepath.Join(root, "xdg-data"))
 		t.Setenv("HOME", filepath.Join(root, "home"))
 	}
-	cfgPath, dataDir, err := resolveLocationsFrom(exe, "")
+	dataDir, err := resolveLocationsFrom(exe, "")
 	if err != nil {
 		t.Fatalf("解析安装路径失败: %v", err)
 	}
 	installDir := filepath.Dir(exe)
-	if strings.HasPrefix(cfgPath, installDir) || strings.HasPrefix(dataDir, installDir) {
-		t.Fatalf("只读安装目录不应被写入: config=%s data=%s", cfgPath, dataDir)
+	if strings.HasPrefix(dataDir, installDir) {
+		t.Fatalf("只读安装目录不应被写入: data=%s", dataDir)
 	}
-	if filepath.Base(filepath.Dir(cfgPath)) != "mago" || filepath.Base(dataDir) != "mago" {
-		t.Fatalf("配置与数据应落在 mago 用户目录: config=%s data=%s", cfgPath, dataDir)
+	if filepath.Base(dataDir) != "mago" {
+		t.Fatalf("数据应落在 mago 用户目录: %s", dataDir)
 	}
 }
 
@@ -272,22 +229,19 @@ func TestResolveLocationsPrefersPortableTree(t *testing.T) {
 		t.Fatal(err)
 	}
 	exe := filepath.Join(root, "runtimes", "bin", "mago")
-	cfgPath, dataDir, err := resolveLocationsFrom(exe, "")
+	dataDir, err := resolveLocationsFrom(exe, "")
 	if err != nil {
 		t.Fatal(err)
-	}
-	if cfgPath != filepath.Join(root, "runtimes", "config", "config.toml") {
-		t.Fatalf("便携模式的配置路径错误: %s", cfgPath)
 	}
 	if dataDir != filepath.Join(root, "runtimes") {
 		t.Fatalf("便携模式的数据目录错误: %s", dataDir)
 	}
 	alt := filepath.Join(root, "alt")
-	cfgPath, dataDir, err = resolveLocationsFrom(exe, alt)
+	dataDir, err = resolveLocationsFrom(exe, alt)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfgPath != filepath.Join(alt, "config.toml") || dataDir != alt {
-		t.Fatalf("MAGO_RUNTIMES 应优先: config=%s data=%s", cfgPath, dataDir)
+	if dataDir != alt {
+		t.Fatalf("MAGO_RUNTIMES 应优先: %s", dataDir)
 	}
 }

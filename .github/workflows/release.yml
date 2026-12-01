@@ -123,7 +123,7 @@ jobs:
         with:
           go-version-file: go.mod
       # mago 同时分发命令行：每个平台一个压缩包，内含 mago / magdown
-      # 两个入口、README 与配置示例。桌面安装包由上面的 job 负责。
+      # 两个入口与 README。桌面安装包由上面的 job 负责。
       - name: Package the standalone CLI
         shell: bash
         run: |
@@ -143,7 +143,7 @@ jobs:
                 -trimpath -ldflags="-s -w" \
                 -o "dist/$stage/${cmd}${ext}" "./cmd/$cmd"
             done
-            cp README.md config.toml.example "dist/$stage/"
+            cp README.md "dist/$stage/"
             if [ "$os" = "windows" ]; then
               # 用标准库生成 zip，不依赖 runner 上是否装了 zip 命令。
               (cd dist && python3 -m zipfile -c "${name}.zip" "$stage")

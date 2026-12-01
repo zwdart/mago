@@ -51,12 +51,10 @@ mago/
 ├── build/                # MyGo 打包产物（已忽略）
 ├── runtimes/             # 所有运行时产物（已忽略）
 │   ├── bin/              # mago[.exe] / magdown[.exe]
-│   ├── config/           # config.toml
 │   ├── downloads/        # 下载文件
-│   ├── state/            # state.db
+│   ├── state/            # state.db（同时保存界面设置）
 │   ├── completion/       # .torrent.bolt.db
 │   └── torrents/         # 导出的 .torrent
-├── config.toml.example
 ├── CHANGELOG.md          # 发版说明（同时写进更新清单）
 ├── .gitattributes        # 发布脚本保持 LF
 ├── .gitignore
@@ -77,7 +75,7 @@ cd mago
 ./scripts/dev.sh build
 ```
 
-配置文件是可选的：首次运行不写任何文件，直接用内置默认值启动，因此装在只读目录（如 `/opt`）里也能正常使用。需要自定义时执行 `mago config init` 生成模板（路径见「配置项」一节），改完重启生效。
+配置统一保存在界面设置中，程序**不读取也不生成 `config.toml`**，因此装在只读目录（如 `/opt`）里也能正常使用。下载目录、限速、上传与种子导出在「设置 → 下载」里修改，重启后生效。
 
 **启动界面：**
 
@@ -171,30 +169,30 @@ magnet 链接只含 infohash。程序通过 DHT / tracker 取回元数据后，�
 
 ## 配置项
 
-配置文件**可选**：没有文件时直接用内置默认值，不会向安装目录写任何东西。需要自定义时用 `mago config init` 生成模板，`mago config` 查看实际路径。
+**没有 `config.toml`，也不会生成。** 所有用户可调项都保存在界面设置里（状态库 `state.db` 的 `settings` 表），和主题、语言、剪贴板等设置用的是同一套持久化；命令行启动时读取同一份数据。`mago config` 可查看数据目录与当前生效的下载设置。
 
-| 场景 | 配置文件 | 数据目录（下载 / 状态库 / 完成度 / 种子） |
-|------|----------|------------------------------------------|
-| 系统安装（deb / dmg / installer） | Linux `~/.config/mago/config.toml`；macOS `~/Library/Application Support/mago/config.toml`；Windows `%AppData%\mago\config.toml` | Linux `~/.local/share/mago/`；macOS `~/Library/Application Support/mago/`；Windows `%LOCALAPPDATA%\mago\` |
-| 源码 / 便携（存在 `runtimes/` 或 `mygo.json`） | `runtimes/config/config.toml` | `runtimes/` |
-| `MAGO_RUNTIMES` 指定 | 该目录下 `config/config.toml`（目录名为 `runtimes` 时）或 `config.toml` | 该目录 |
+| 场景 | 数据目录（下载 / 状态库 / 完成度 / 种子 / 设置） |
+|------|--------------------------------------------------|
+| 系统安装（deb / dmg / installer） | Linux `~/.local/share/mago/`；macOS `~/Library/Application Support/mago/`；Windows `%LOCALAPPDATA%\mago\` |
+| 源码 / 便携（存在 `runtimes/` 或 `mygo.json`） | `runtimes/` |
+| `MAGO_RUNTIMES` 指定 | 该目录 |
 
-配置与数据遵循 XDG 规范：设置了 `XDG_CONFIG_HOME` / `XDG_DATA_HOME` 时优先使用。相对路径统一基于**数据目录**解析。
+数据目录遵循 XDG 规范：设置了 `XDG_DATA_HOME` 时优先使用。只读的安装目录（如 `/opt`）不会被写入。
 
-| 配置键 | 默认值 | 说明 |
-|--------|--------|------|
-| `download.dir` | `./downloads` | 下载文件目录 |
-| `download.rate_limit_kb` | `0` | 下载限速 KB/s，`0` 不限速 |
-| `network.listen_port` | `42069` | BT 监听端口，`0` 随机 |
-| `network.enable_upload` | `true` | 是否允许上传 |
-| `network.max_peers` | `50` | 每个 torrent 的最大 peer 数 |
-| `network.magnet_timeout_sec` | `120` | 元数据等待超时秒数 |
-| `storage.state_db` | `./state/state.db` | 状态库路径 |
-| `storage.completion_dir` | `./completion` | piece 完成度目录 |
-| `storage.save_torrent` | `true` | 是否导出 `.torrent` |
-| `storage.torrent_dir` | `./torrents` | 种子文件目录 |
+| 界面设置 | 默认值 | 说明 |
+|----------|--------|------|
+| 下载目录 | `<数据目录>/downloads` | 可在「设置 → 下载」里选任意目录 |
+| 下载限速 | `0`（不限速） | KB/s，重启后生效 |
+| 监听端口 | `42069` | `0` 表示随机；开发构建自动使用随机端口 |
+| 允许上传 | 开启 | 关闭可能影响获取 peer |
+| 最大 peer 数 | `50` | 每个 torrent 生效 |
+| 元数据超时 | `120` 秒 | 超时则放弃该任务 |
+| 状态库 | `<数据目录>/state/state.db` | 由代码决定，不可修改 |
+| 完成度目录 | `<数据目录>/completion` | 断点续传关键，BoltDB 无 CGO |
+| 导出种子 | 开启 | 元数据就绪后写出 `.torrent` |
+| 种子目录 | `<数据目录>/torrents` | 导出的种子文件 |
 
-修改配置后需重启程序；限速无法在运行中动态调整。
+在界面里修改下载目录、限速、上传与种子导出后需**重启程序**；限速无法在运行中动态调整。其余项使用内置默认值。
 
 ## 国际化与语言
 

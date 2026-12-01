@@ -4,6 +4,16 @@
 既作为 GitHub Release 的说明，也写进更新清单显示在应用的更新窗口里。
 版本号以 `mygo.json` 的 `version` 为准，打标签时必须是 `v<版本号>`。
 
+## 0.1.1
+
+修复系统安装版在只读目录（如 Linux `/opt/mago`）下启动失败的问题，并同步修正发布流程。
+
+- **配置改为应用内持久化**：彻底移除 `config.toml` 机制，不再读取、也不再生成任何配置文件；下载参数与主题、语言、剪贴板开关统一存进状态库的 `settings` 表，命令行与桌面界面共用同一份设置，启动过程对安装目录零写入。
+- **数据目录遵循 XDG**：系统安装时数据落到用户目录（Linux `~/.local/share/mago/`、macOS `~/Library/Application Support/mago/`、Windows `%LOCALAPPDATA%\mago\`），支持 `XDG_DATA_HOME` / `XDG_CONFIG_HOME`；源码 / 便携部署仍使用 `runtimes/`，`MAGO_RUNTIMES` 可覆盖。
+- **界面新增下载设置**：「设置 → 下载」可直接选择下载目录、限速、是否允许上传、是否导出 `.torrent`，改动重启后生效。
+- **`mago config` 改为只读**：仅显示当前数据目录与设置值，不再提供生成配置文件的子命令；`config.toml.example` 与 `BurntSushi/toml` 依赖一并移除。
+- **发布流程**：`.gitattributes` 补充 `*.go text eol=lf`，避免 Windows runner 按 CRLF 检出源码导致 `gofmt -l .` 全量误报；版本校验失败时明确打印标签、版本与期望值。
+
 ## 0.1.0
 
 第一个发布版本：本地优先的磁力下载客户端，无账号、无云端、无 WebView。

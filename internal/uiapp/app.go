@@ -84,8 +84,6 @@ type app struct {
 	lastClipCheck    time.Time
 	clipWatchEnabled atomic.Bool
 
-	bootNotice string
-
 	lastActivity time.Time
 }
 
@@ -102,41 +100,39 @@ func Run() error {
 	}
 	a.useUpdater()
 	mygo.App.WhenReady(func() {
-		configPath, err := config.Path()
+		// 配置统一保存在界面设置（SQLite settings 表）里，不再读写 config.toml。
+		// 只读的安装目录（如 /opt）因此不会触发任何写文件操作。
+		dataDir, err := config.DataDir()
 		if err != nil {
 			mygo.Dialog.Error(tr("dialog.error.startup"), err.Error())
 			mygo.App.Quit()
 			return
 		}
-		// 配置文件是可选的：不存在时 Load 直接返回内置默认值，不再写安装目录。
-		cfg, err := config.Load(configPath)
-		if err != nil {
-			mygo.Dialog.Error(tr("dialog.error.config"), err.Error())
-			mygo.App.Quit()
-			return
-		}
-		if config.DevMode() {
-			// 开发构建常与正式版同时运行，固定端口会冲突，改用随机端口。
-			cfg.Network.ListenPort = 0
-		}
-		a.cfg = cfg
-
-		st, err := store.Open(cfg.Storage.StateDB)
+		st, err := store.Open(config.StateDB(dataDir))
 		if err != nil {
 			mygo.Dialog.Error(tr("dialog.error.store"), err.Error())
 			mygo.App.Quit()
 			return
 		}
 		a.st = st
+		all, err := st.Settings()
+		if err != nil {
+			mygo.Dialog.Error(tr("dialog.error.store"), err.Error())
+			mygo.App.Quit()
+			return
+		}
+		cfg := config.FromSettings(all, dataDir)
+		if config.DevMode() {
+			// 开发构建常与正式版同时运行，固定端口会冲突，改用随机端口。
+			cfg.Network.ListenPort = 0
+		}
+		a.cfg = cfg
 		a.settings = loadSettings(st)
 		// 主题需要主循环就绪后应用；loadSettings 本身保持纯读取。
 		a.settings.ApplyAppearance()
 		// 桌面端保存的语言偏好优先于系统检测；MAGO_LANG 仍最高优先。
 		if a.settings.Language != "" {
 			i18n.Init(a.settings.Language)
-		}
-		if a.bootNotice != "" {
-			a.bootNotice = tr("toast.boot_config", a.bootNotice)
 		}
 		if knownScope(a.settings.LastScope) {
 			a.scope = a.settings.LastScope
@@ -149,9 +145,6 @@ func Run() error {
 			a.lastActivity = time.Unix(a.settings.lastActivity, 0)
 		}
 		a.reloadTasks()
-		if a.bootNotice != "" {
-			a.say(a.bootNotice)
-		}
 		a.startSession()
 
 		a.win = mygo.NewWindow(mygo.WindowOptions{
@@ -352,6 +345,29 @@ func (a *app) saveSettings() {
 	a.settings.lastActivity = a.lastActivity.Unix()
 	if err := saveSettings(a.st, a.settings); err != nil {
 		fmt.Fprintln(os.Stderr, tr("log.save_settings_fail", err))
+	}
+}
+
+// saveDownloadPrefs 把界面里的下载参数写回 settings 表，与主题、语言等
+// 用户设置共用同一套持久化，不再依赖 config.toml。
+// 只写界面实际暴露的键，避免开发模式下临时改动的监听端口被保存下来。
+func (a *app) saveDownloadPrefs() {
+	if a.st == nil || a.cfg == nil {
+		return
+	}
+	keep := map[string]bool{
+		config.KeyDownloadDir:  true,
+		config.KeyRateLimitKB:  true,
+		config.KeyEnableUpload: true,
+		config.KeySaveTorrent:  true,
+	}
+	for k, v := range a.cfg.ToSettings() {
+		if !keep[k] {
+			continue
+		}
+		if err := a.st.SetSetting(k, v); err != nil {
+			fmt.Fprintln(os.Stderr, tr("log.save_settings_fail", err))
+		}
 	}
 }
 

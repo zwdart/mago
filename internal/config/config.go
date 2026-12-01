@@ -1,83 +1,61 @@
-// Package config 负责加载、校验并生成 magdown 的 TOML 配置文件。
+// Package config 负责计算运行时数据目录并组装下载配置。
+// 所有用户可调项统一保存在界面设置（SQLite settings 表）中，
+// 不再读取或生成 config.toml——安装目录只读时也能正常启动。
 package config
 
 import (
-	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
-
-	"github.com/BurntSushi/toml"
 
 	"mago/internal/i18n"
 )
 
-// ErrCreated 表示 Init 已写出默认配置模板，调用方可据此打印提示。
-var ErrCreated = i18n.Error("err.config_created")
+// 界面设置里下载参数的键名；CLI 与桌面端读同一份数据。
+const (
+	KeyDownloadDir   = "downloadDir"
+	KeyRateLimitKB   = "rateLimitKB"
+	KeyListenPort    = "listenPort"
+	KeyEnableUpload  = "enableUpload"
+	KeyMaxPeers      = "maxPeers"
+	KeyMagnetTimeout = "magnetTimeoutSec"
+	KeySaveTorrent   = "saveTorrent"
+	KeyTorrentDir    = "torrentDir"
+)
 
-// defaultConfigTemplate 按当前语言生成带注释的默认配置模板。
-func defaultConfigTemplate() string {
-	return strings.Join([]string{
-		i18n.T("config.comment.header"),
-		i18n.T("config.comment.restart"),
-		i18n.T("config.comment.relative"),
-		"",
-		"[download]",
-		i18n.T("config.comment.download_dir"),
-		`dir = "./downloads"`,
-		i18n.T("config.comment.rate_limit"),
-		"rate_limit_kb = 0",
-		"",
-		"[network]",
-		i18n.T("config.comment.listen_port"),
-		"listen_port = 42069",
-		i18n.T("config.comment.enable_upload"),
-		"enable_upload = true",
-		i18n.T("config.comment.max_peers"),
-		"max_peers = 50",
-		i18n.T("config.comment.magnet_timeout"),
-		"magnet_timeout_sec = 120",
-		"",
-		"[storage]",
-		i18n.T("config.comment.state_db"),
-		`state_db = "./state/state.db"`,
-		i18n.T("config.comment.completion_dir"),
-		`completion_dir = "./completion"`,
-		i18n.T("config.comment.save_torrent"),
-		"save_torrent = true",
-		i18n.T("config.comment.torrent_dir"),
-		`torrent_dir = "./torrents"`,
-		"",
-	}, "\n")
-}
+const (
+	defaultRateLimitKB   = 0
+	defaultListenPort    = 42069
+	defaultMaxPeers      = 50
+	defaultMagnetTimeout = 120
+)
 
-// Config 保存所有用户可调参数；代码中不硬编码这些值。
+// Config 保存所有运行时参数。用户可调项由界面设置覆盖，其余按数据目录推导。
 type Config struct {
-	Download DownloadConfig `toml:"download"`
-	Network  NetworkConfig  `toml:"network"`
-	Storage  StorageConfig  `toml:"storage"`
+	Download DownloadConfig
+	Network  NetworkConfig
+	Storage  StorageConfig
 }
 
 type DownloadConfig struct {
-	Dir         string `toml:"dir"`
-	RateLimitKB int    `toml:"rate_limit_kb"`
+	Dir         string
+	RateLimitKB int
 }
 
 type NetworkConfig struct {
-	ListenPort       int  `toml:"listen_port"`
-	EnableUpload     bool `toml:"enable_upload"`
-	MaxPeers         int  `toml:"max_peers"`
-	MagnetTimeoutSec int  `toml:"magnet_timeout_sec"`
+	ListenPort       int
+	EnableUpload     bool
+	MaxPeers         int
+	MagnetTimeoutSec int
 }
 
 type StorageConfig struct {
-	StateDB       string `toml:"state_db"`
-	CompletionDir string `toml:"completion_dir"`
-	// 使用指针以区分“显式关闭”和旧配置缺少该键（缺少时按开启处理）。
-	SaveTorrent *bool  `toml:"save_torrent"`
-	TorrentDir  string `toml:"torrent_dir"`
+	StateDB       string
+	CompletionDir string
+	SaveTorrent   *bool
+	TorrentDir    string
 }
 
 // SaveTorrentEnabled 返回是否导出 .torrent 文件；未配置时默认开启。
@@ -85,20 +63,116 @@ func (c *Config) SaveTorrentEnabled() bool {
 	return c.Storage.SaveTorrent == nil || *c.Storage.SaveTorrent
 }
 
-// resolveLocations 决定配置文件位置与运行时数据根目录。优先级如下：
+// Default 返回按数据目录展开的内置默认配置，不依赖任何外部文件。
+func Default(dataDir string) *Config {
+	on := true
+	cfg := &Config{
+		Download: DownloadConfig{RateLimitKB: defaultRateLimitKB},
+		Network: NetworkConfig{
+			ListenPort:       defaultListenPort,
+			EnableUpload:     true,
+			MaxPeers:         defaultMaxPeers,
+			MagnetTimeoutSec: defaultMagnetTimeout,
+		},
+		Storage: StorageConfig{SaveTorrent: &on},
+	}
+	cfg.resolvePaths(dataDir, "./downloads", "./state/state.db", "./completion", "./torrents")
+	return cfg
+}
+
+// FromSettings 用界面设置覆盖默认值；缺失或非法值一律回退默认，
+// 避免数据库里的脏数据让程序启动失败。
+func FromSettings(all map[string]string, dataDir string) *Config {
+	cfg := Default(dataDir)
+	if v := strings.TrimSpace(all[KeyDownloadDir]); v != "" {
+		cfg.Download.Dir = resolvePath(dataDir, v)
+	}
+	if v, ok := intAtLeast(all[KeyRateLimitKB], 0); ok {
+		cfg.Download.RateLimitKB = v
+	}
+	if v, ok := intAtLeast(all[KeyListenPort], 0); ok && v <= 65535 {
+		cfg.Network.ListenPort = v
+	}
+	if v, ok := parseBool(all[KeyEnableUpload]); ok {
+		cfg.Network.EnableUpload = v
+	}
+	if v, ok := intAtLeast(all[KeyMaxPeers], 1); ok {
+		cfg.Network.MaxPeers = v
+	}
+	if v, ok := intAtLeast(all[KeyMagnetTimeout], 1); ok {
+		cfg.Network.MagnetTimeoutSec = v
+	}
+	if v, ok := parseBool(all[KeySaveTorrent]); ok {
+		cfg.Storage.SaveTorrent = &v
+	}
+	if v := strings.TrimSpace(all[KeyTorrentDir]); v != "" {
+		cfg.Storage.TorrentDir = resolvePath(dataDir, v)
+	}
+	return cfg
+}
+
+// ToSettings 把用户可调项写回界面设置的键空间，供设置界面保存。
+func (c *Config) ToSettings() map[string]string {
+	return map[string]string{
+		KeyDownloadDir:   c.Download.Dir,
+		KeyRateLimitKB:   strconv.Itoa(c.Download.RateLimitKB),
+		KeyListenPort:    strconv.Itoa(c.Network.ListenPort),
+		KeyEnableUpload:  strconv.FormatBool(c.Network.EnableUpload),
+		KeyMaxPeers:      strconv.Itoa(c.Network.MaxPeers),
+		KeyMagnetTimeout: strconv.Itoa(c.Network.MagnetTimeoutSec),
+		KeySaveTorrent:   strconv.FormatBool(c.SaveTorrentEnabled()),
+		KeyTorrentDir:    c.Storage.TorrentDir,
+	}
+}
+
+func intAtLeast(v string, min int) (int, bool) {
+	n, err := strconv.Atoi(strings.TrimSpace(v))
+	if err != nil || n < min {
+		return 0, false
+	}
+	return n, true
+}
+
+func parseBool(v string) (bool, bool) {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "yes", "on":
+		return true, true
+	case "0", "false", "no", "off":
+		return false, true
+	}
+	return false, false
+}
+
+// StateDB 返回状态库路径。数据目录确定后由代码推导，不再是用户配置项。
+func StateDB(dataDir string) string {
+	return filepath.Join(dataDir, "state", "state.db")
+}
+
+func (c *Config) resolvePaths(base, dir, stateDB, completion, torrentDir string) {
+	c.Download.Dir = resolvePath(base, dir)
+	c.Storage.StateDB = resolvePath(base, stateDB)
+	c.Storage.CompletionDir = resolvePath(base, completion)
+	c.Storage.TorrentDir = resolvePath(base, torrentDir)
+}
+
+func resolvePath(base, path string) string {
+	if filepath.IsAbs(path) {
+		return filepath.Clean(path)
+	}
+	return filepath.Join(base, path)
+}
+
+// resolveLocations 决定运行时数据目录。优先级如下：
 //
-//  1. MAGO_RUNTIMES：便携模式 / CI，配置与数据都放在指定目录；
-//  2. 可执行文件位于含 runtimes/ 或 mygo.json 的目录树：源码 / 开发模式，
-//     沿用项目自带的 runtimes 目录；
-//  3. 系统安装（/opt、/usr/bin 等只读位置）：配置放用户配置目录，
-//     下载内容、状态库和完成度放用户数据目录，遵循 XDG 规范。
+//  1. MAGO_RUNTIMES：便携模式 / CI，全部数据放在指定目录；
+//  2. 可执行文件位于含 runtimes/ 或 mygo.json 的目录树：源码 / 开发模式；
+//  3. 系统安装（/opt、/usr/bin 等只读位置）：用户数据目录，遵循 XDG。
 //
-// 第 3 条是 Linux 安装包的关键：/opt/mago 属于 root，普通用户无权写，
-// 把文件写到可执行文件同级必然报 permission denied。
-func resolveLocations() (configPath, dataDir string, err error) {
+// 第 3 条是 Linux 安装包的关键：/opt/mago 属于 root，普通用户无权写。
+func resolveLocations() (string, error) {
 	exe, err := os.Executable()
 	if err != nil {
-		return "", "", i18n.Errorf("err.locate_exe", err)
+		return "", i18n.Errorf("err.locate_exe", err)
 	}
 	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
 		exe = resolved
@@ -106,45 +180,22 @@ func resolveLocations() (configPath, dataDir string, err error) {
 	return resolveLocationsFrom(exe, os.Getenv("MAGO_RUNTIMES"))
 }
 
-func resolveLocationsFrom(exe, envRuntimes string) (configPath, dataDir string, err error) {
+func resolveLocationsFrom(exe, envRuntimes string) (string, error) {
 	if v := strings.TrimSpace(envRuntimes); v != "" {
 		base, err := filepath.Abs(v)
 		if err != nil {
-			return "", "", i18n.Errorf("err.resolve_runtimes", err)
+			return "", i18n.Errorf("err.resolve_runtimes", err)
 		}
-		cp, dd := portablePaths(base)
-		return cp, dd, nil
+		return base, nil
 	}
 	if base, ok := findPortableBase(exe); ok {
-		cp, dd := portablePaths(base)
-		return cp, dd, nil
+		return base, nil
 	}
-	cfgDir, err := userConfigDir()
+	dir, err := userDataDir()
 	if err != nil {
-		return "", "", i18n.Errorf("err.user_dirs", err)
+		return "", i18n.Errorf("err.user_dirs", err)
 	}
-	dd, err := userDataDir()
-	if err != nil {
-		return "", "", i18n.Errorf("err.user_dirs", err)
-	}
-	return filepath.Join(cfgDir, "config.toml"), dd, nil
-}
-
-// portablePaths 给出「单目录」模式下的配置与数据位置；目录名是 runtimes
-// 时把配置收进 config/ 子目录（与项目目录约定一致）。
-func portablePaths(base string) (configPath, dataDir string) {
-	if strings.EqualFold(filepath.Base(base), "runtimes") {
-		return filepath.Join(base, "config", "config.toml"), base
-	}
-	return filepath.Join(base, "config.toml"), base
-}
-
-func userConfigDir() (string, error) {
-	dir, err := os.UserConfigDir()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(dir, "mago"), nil
+	return dir, nil
 }
 
 // userDataDir 返回用户级数据目录。Go 标准库没有 UserDataDir，这里按各平台
@@ -179,21 +230,20 @@ func userDataDir() (string, error) {
 	}
 }
 
-// BaseDir 返回运行时数据根目录，供外部查询（例如 CLI 打印路径）。
+// BaseDir 返回运行时数据根目录，供外部查询。
 func BaseDir() (string, error) {
-	_, dataDir, err := resolveLocations()
-	return dataDir, err
+	return DataDir()
 }
 
 // DataDir 是 BaseDir 的语义化别名，表示下载内容、状态库、完成度记录的根目录。
 func DataDir() (string, error) {
-	return BaseDir()
+	return resolveLocations()
 }
 
 // baseDirFrom 从可执行文件位置向上寻找项目根目录：优先命中 runtimes 目录，
 // 其次命中 mygo.json（MyGo 开发的二进制位于 .mygo/dev/<os>-<arch>/ 下）。
 // 开发模式使用独立的 runtimes/dev，不与正式版争用完成度库和下载会话。
-// 都找不到时返回 false，由调用方改用用户级目录。
+// 都找不到时退化为可执行文件同级，供旧测试与独立部署参考。
 func baseDirFrom(exe string) string {
 	if base, ok := findPortableBase(exe); ok {
 		return base
@@ -248,124 +298,4 @@ func DevMode() bool {
 		exe = resolved
 	}
 	return isDevExecutable(exe)
-}
-
-// Path 返回配置文件路径。便携模式下位于 runtimes/config/config.toml
-// （或可执行文件同级），系统安装时位于用户配置目录。
-func Path() (string, error) {
-	path, _, err := resolveLocations()
-	return path, err
-}
-
-// Load 读取配置。配置文件是可选的：不存在时直接使用内置默认值，不写磁盘，
-// 因此在只读的安装目录（如 /opt）里也能正常启动。需要自定义时用 Init 生成模板。
-// 配置项拼写错误会导致解析失败，不静默使用零值配置。
-func Load(path string) (*Config, error) {
-	_, dataDir, err := resolveLocations()
-	if err != nil {
-		return nil, err
-	}
-	return load(path, dataDir)
-}
-
-// Init 把默认配置模板写到 path，返回 ErrCreated 表示已生成。
-// 文件已存在时不覆盖，避免冲掉用户改动。
-func Init(path string) error {
-	if _, err := os.Stat(path); err == nil {
-		return i18n.Error("err.config_exists", path)
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return i18n.Errorf("err.check_config", err, path)
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return i18n.Errorf("err.create_config_dir", err, filepath.Dir(path))
-	}
-	if err := os.WriteFile(path, []byte(defaultConfigTemplate()), 0o644); err != nil {
-		return i18n.Errorf("err.write_config", err, path)
-	}
-	return ErrCreated
-}
-
-// defaults 用内置模板构造配置，保证「没有配置文件」与「生成的默认文件」等价。
-func defaults(base string) (*Config, error) {
-	var cfg Config
-	if _, err := toml.Decode(defaultConfigTemplate(), &cfg); err != nil {
-		return nil, i18n.Errorf("err.parse_config", err, "built-in defaults")
-	}
-	if err := cfg.validate(); err != nil {
-		return nil, fmt.Errorf("%s: %w", i18n.T("err.validate_config", "built-in defaults"), err)
-	}
-	cfg.resolvePaths(base)
-	return &cfg, nil
-}
-
-// load 是带显式运行时根目录的加载实现，便于测试。
-func load(path, base string) (*Config, error) {
-	if _, err := os.Stat(path); err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			return nil, i18n.Errorf("err.check_config", err, path)
-		}
-		return defaults(base)
-	}
-
-	var cfg Config
-	md, err := toml.DecodeFile(path, &cfg)
-	if err != nil {
-		return nil, i18n.Errorf("err.parse_config", err, path)
-	}
-	if undecoded := md.Undecoded(); len(undecoded) > 0 {
-		keys := make([]string, 0, len(undecoded))
-		for _, key := range undecoded {
-			keys = append(keys, key.String())
-		}
-		return nil, i18n.Error("err.unknown_config_keys", path, strings.Join(keys, ", "))
-	}
-	if err := cfg.validate(); err != nil {
-		return nil, fmt.Errorf("%s: %w", i18n.T("err.validate_config", path), err)
-	}
-	cfg.resolvePaths(base)
-	return &cfg, nil
-}
-
-// resolvePaths 把相对路径解析为基于运行时根目录的绝对路径，
-// 保证下载内容、数据库和完成度记录都落在 runtimes 下。
-func (c *Config) resolvePaths(base string) {
-	c.Download.Dir = resolvePath(base, c.Download.Dir)
-	c.Storage.StateDB = resolvePath(base, c.Storage.StateDB)
-	c.Storage.CompletionDir = resolvePath(base, c.Storage.CompletionDir)
-	if strings.TrimSpace(c.Storage.TorrentDir) == "" {
-		c.Storage.TorrentDir = "./torrents"
-	}
-	c.Storage.TorrentDir = resolvePath(base, c.Storage.TorrentDir)
-}
-
-func resolvePath(base, path string) string {
-	if filepath.IsAbs(path) {
-		return filepath.Clean(path)
-	}
-	return filepath.Join(base, path)
-}
-
-func (c *Config) validate() error {
-	if strings.TrimSpace(c.Download.Dir) == "" {
-		return i18n.Error("err.validate.dir_empty")
-	}
-	if c.Download.RateLimitKB < 0 {
-		return i18n.Error("err.validate.rate_negative")
-	}
-	if c.Network.ListenPort < 0 || c.Network.ListenPort > 65535 {
-		return i18n.Error("err.validate.port")
-	}
-	if c.Network.MaxPeers <= 0 {
-		return i18n.Error("err.validate.peers")
-	}
-	if c.Network.MagnetTimeoutSec <= 0 {
-		return i18n.Error("err.validate.timeout")
-	}
-	if strings.TrimSpace(c.Storage.StateDB) == "" {
-		return i18n.Error("err.validate.state_db")
-	}
-	if strings.TrimSpace(c.Storage.CompletionDir) == "" {
-		return i18n.Error("err.validate.completion_dir")
-	}
-	return nil
 }

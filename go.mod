@@ -5,7 +5,6 @@ go 1.27.3
 tool github.com/egoist/mygo/cmd/mygo
 
 require (
-	github.com/BurntSushi/toml v1.6.0
 	github.com/anacrolix/torrent v1.64.0
 	github.com/egoist/mygo v0.7.1-0.20261027023711-da3657e7f86a
 	golang.org/x/time v0.16.0

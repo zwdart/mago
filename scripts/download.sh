@@ -30,7 +30,7 @@ usage() {
   resume <infohash>     恢复暂停/中断的任务并立即下载
   pause <infohash>      暂停任务（对当前会话不热生效）
   start | all           无参数启动，续传所有 downloading 状态的任务
-  config                显示当前使用的配置文件路径
+  config                显示数据目录与当前下载设置
   help                  显示帮助
 
 说明：
@@ -63,17 +63,6 @@ need_args() {
 run_magdown() {
   require_bin
   "$bin" "$@"
-}
-
-show_config() {
-  require_bin
-  local parent
-  parent="$(cd "$(dirname "$bin")" && pwd)"
-  if [[ "$(basename "$parent")" == "bin" && -d "$(dirname "$parent")/config" ]]; then
-    printf '%s\n' "$(dirname "$parent")/config/config.toml"
-    return
-  fi
-  printf '%s\n' "$(dirname "$bin")/config.toml"
 }
 
 case "${1:-help}" in
@@ -110,7 +99,7 @@ case "${1:-help}" in
     ;;
   config)
     need_args 1 "$#" config
-    show_config
+    run_magdown config
     ;;
   help|-h|--help)
     usage
