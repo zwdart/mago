@@ -70,11 +70,13 @@ type app struct {
 	searchTimer *time.Timer
 	history     []string
 
-	add        addDialog
-	confirm    confirmDialog
-	filePicker filePicker
-	pendingNew map[string]bool
-	toast      string
+	add          addDialog
+	confirm      confirmDialog
+	filePicker   filePicker
+	netDoctor    netDoctorState
+	trackerCheck trackerCheckState
+	pendingNew   map[string]bool
+	toast        string
 	// detailOverlay 为 true 时，即使当前布局不含详情栏也临时显示右侧详情。
 	detailOverlay bool
 
@@ -285,6 +287,12 @@ func (a *app) redraw() {
 	if a.settingsWin != nil {
 		a.settingsWin.Invalidate()
 	}
+	if a.netDoctor.win != nil {
+		a.netDoctor.win.Invalidate()
+	}
+	if a.trackerCheck.win != nil {
+		a.trackerCheck.win.Invalidate()
+	}
 }
 
 func (a *app) showMain() {
@@ -356,10 +364,17 @@ func (a *app) saveDownloadPrefs() {
 		return
 	}
 	keep := map[string]bool{
-		config.KeyDownloadDir:  true,
-		config.KeyRateLimitKB:  true,
-		config.KeyEnableUpload: true,
-		config.KeySaveTorrent:  true,
+		config.KeyDownloadDir:      true,
+		config.KeyRateLimitKB:      true,
+		config.KeyEnableUpload:     true,
+		config.KeySaveTorrent:      true,
+		config.KeyEnableDHT:        true,
+		config.KeyEnablePEX:        true,
+		config.KeyEnablePortMap:    true,
+		config.KeyAutoTrackers:     true,
+		config.KeyMagnetTimeout:    true,
+		config.KeyExtraTrackers:    true,
+		config.KeyDisabledTrackers: true,
 	}
 	for k, v := range a.cfg.ToSettings() {
 		if !keep[k] {

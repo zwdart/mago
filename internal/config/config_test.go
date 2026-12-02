@@ -3,9 +3,12 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
+
+	"mago/internal/netboost"
 )
 
 func TestDefaultConfigPaths(t *testing.T) {
@@ -15,8 +18,15 @@ func TestDefaultConfigPaths(t *testing.T) {
 		t.Fatalf("download 默认值错误: %+v", cfg.Download)
 	}
 	if cfg.Network.ListenPort != 42069 || !cfg.Network.EnableUpload ||
-		cfg.Network.MaxPeers != 50 || cfg.Network.MagnetTimeoutSec != 120 {
+		cfg.Network.MaxPeers != 50 || cfg.Network.MagnetTimeoutSec != 300 {
 		t.Fatalf("network 默认值错误: %+v", cfg.Network)
+	}
+	if !cfg.Network.EnableDHT || !cfg.Network.EnablePEX ||
+		!cfg.Network.EnablePortMapping || !cfg.Network.AutoTrackers {
+		t.Fatalf("找 peer 的四条路径应默认全开: %+v", cfg.Network)
+	}
+	if len(cfg.AllTrackers()) == 0 {
+		t.Fatal("默认应带内置公共 tracker 清单")
 	}
 	if cfg.Storage.StateDB != filepath.Join(base, "state", "state.db") ||
 		cfg.Storage.CompletionDir != filepath.Join(base, "completion") ||
@@ -39,16 +49,25 @@ func TestFromSettingsOverridesDefaults(t *testing.T) {
 		KeyListenPort:    "6881",
 		KeyEnableUpload:  "false",
 		KeyMaxPeers:      "120",
-		KeyMagnetTimeout: "300",
+		KeyMagnetTimeout: "600",
 		KeySaveTorrent:   "false",
 		KeyTorrentDir:    "./seeds",
+		KeyEnableDHT:     "false",
+		KeyAutoTrackers:  "false",
+		KeyExtraTrackers: "udp://mine.example:6969/announce\nhttps://mine.example/announce",
 	}, base)
 	if cfg.Download.Dir != filepath.Join(base, "my-downloads") || cfg.Download.RateLimitKB != 512 {
 		t.Fatalf("下载设置未覆盖: %+v", cfg.Download)
 	}
 	if cfg.Network.ListenPort != 6881 || cfg.Network.EnableUpload ||
-		cfg.Network.MaxPeers != 120 || cfg.Network.MagnetTimeoutSec != 300 {
+		cfg.Network.MaxPeers != 120 || cfg.Network.MagnetTimeoutSec != 600 {
 		t.Fatalf("网络设置未覆盖: %+v", cfg.Network)
+	}
+	if cfg.Network.EnableDHT || cfg.Network.AutoTrackers || len(cfg.Network.ExtraTrackers) != 2 {
+		t.Fatalf("新增网络项未覆盖: %+v", cfg.Network)
+	}
+	if len(cfg.AllTrackers()) != 2 {
+		t.Fatalf("关闭自动补充后只应用自定义清单，得到 %+v", cfg.AllTrackers())
 	}
 	if cfg.SaveTorrentEnabled() {
 		t.Fatal("saveTorrent=false 未生效")
@@ -71,7 +90,7 @@ func TestFromSettingsRejectsInvalidValues(t *testing.T) {
 		KeyTorrentDir:    "",
 	}, base)
 	def := Default(base)
-	if cfg.Download != def.Download || cfg.Network != def.Network {
+	if cfg.Download != def.Download || !reflect.DeepEqual(cfg.Network, def.Network) {
 		t.Fatalf("非法值应回退默认: got=%+v/%+v want=%+v/%+v",
 			cfg.Download, cfg.Network, def.Download, def.Network)
 	}
@@ -86,11 +105,13 @@ func TestToSettingsRoundTrip(t *testing.T) {
 	cfg.Download.Dir = filepath.Join(base, "custom")
 	cfg.Download.RateLimitKB = 256
 	cfg.Network.EnableUpload = false
+	cfg.Network.EnablePEX = false
+	cfg.Network.ExtraTrackers = []string{"https://mine.example/announce"}
 	off := false
 	cfg.Storage.SaveTorrent = &off
 
 	got := FromSettings(cfg.ToSettings(), base)
-	if got.Download != cfg.Download || got.Network != cfg.Network {
+	if got.Download != cfg.Download || !reflect.DeepEqual(got.Network, cfg.Network) {
 		t.Fatalf("往返后配置不一致: got=%+v/%+v want=%+v/%+v",
 			got.Download, got.Network, cfg.Download, cfg.Network)
 	}
@@ -220,6 +241,51 @@ func TestResolveLocationsUsesUserDirsForInstalledExe(t *testing.T) {
 	}
 	if filepath.Base(dataDir) != "mago" {
 		t.Fatalf("数据应落在 mago 用户目录: %s", dataDir)
+	}
+}
+
+func TestAllTrackersMergesBuiltinsAndCustom(t *testing.T) {
+	base := t.TempDir()
+	custom := "udp://mine.example:6969/announce\nhttp://tracker.opentrackr.org:1337/announce/"
+	cfg := FromSettings(map[string]string{KeyExtraTrackers: custom}, base)
+	got := cfg.AllTrackers()
+	if len(got) != len(netboost.DefaultTrackers)+1 {
+		t.Fatalf("内置清单 + 1 个自定义（另一个与内置重复）应为 %d 项，得到 %+v",
+			len(netboost.DefaultTrackers)+1, got)
+	}
+	if got[0] != netboost.DefaultTrackers[0] {
+		t.Fatal("内置清单应排在前面")
+	}
+	if got[len(got)-1] != "udp://mine.example:6969/announce" {
+		t.Fatalf("自定义清单应排在后面: %s", got[len(got)-1])
+	}
+}
+
+func TestDisabledTrackersRoundTripAndFilter(t *testing.T) {
+	base := t.TempDir()
+	cfg := Default(base)
+	builtin := netboost.DefaultTrackers[0]
+	// 尾斜杠应与内置项归一化后命中，验证排除表不依赖精确字符串。
+	cfg.Network.DisabledTrackers = []string{builtin + "/"}
+	cfg.Network.ExtraTrackers = []string{"https://mine.example/announce", "udp://keep.example:80/announce"}
+
+	got := FromSettings(cfg.ToSettings(), base)
+	if !reflect.DeepEqual(got.Network.DisabledTrackers, cfg.Network.DisabledTrackers) {
+		t.Fatalf("排除表往返丢失: %+v", got.Network.DisabledTrackers)
+	}
+	list := got.AllTrackers()
+	want := len(netboost.DefaultTrackers) - 1 + 2 // 停用 1 个内置，追加 2 个自定义
+	if len(list) != want {
+		t.Fatalf("停用项应被过滤，期望 %d 项，得到 %d: %+v", want, len(list), list)
+	}
+	for _, item := range list {
+		if item == builtin {
+			t.Fatalf("停用的内置项仍出现在清单里: %s", item)
+		}
+	}
+	got.Network.AutoTrackers = false
+	if len(got.AllTrackers()) != 2 {
+		t.Fatal("关闭自动补充时排除表不应误删自定义项")
 	}
 }
 

@@ -261,6 +261,78 @@ func (a *app) settingsView(c *ui.Context) {
 			})
 		})
 
+		group(tr("settings.group.network"), func() {
+			// 网络开关共用一套「改配置 → 写 settings 表 → 刷新」逻辑，
+			// 以后新增开关只要再加一行 netRow。
+			netRow := func(label, desc string, value *bool, key string) {
+				row(label, desc+"\n"+tr("settings.restart_hint"), func() {
+					if ui.Switch(c.Key(key), value).Label(label).Changed() {
+						a.saveDownloadPrefs()
+						a.changed()
+					}
+				})
+			}
+			netRow(tr("settings.auto_trackers"), tr("settings.auto_trackers_desc"),
+				&a.cfg.Network.AutoTrackers, "auto-trackers")
+			netRow(tr("settings.enable_dht"), tr("settings.enable_dht_desc"),
+				&a.cfg.Network.EnableDHT, "enable-dht")
+			netRow(tr("settings.enable_pex"), tr("settings.enable_pex_desc"),
+				&a.cfg.Network.EnablePEX, "enable-pex")
+			netRow(tr("settings.port_mapping"), tr("settings.port_mapping_desc"),
+				&a.cfg.Network.EnablePortMapping, "enable-port-mapping")
+			row(tr("settings.magnet_timeout"),
+				tr("settings.magnet_timeout_desc")+"\n"+tr("settings.restart_hint"), func() {
+					values := []int{60, 120, 300, 600}
+					labels := make([]string, len(values))
+					chosen := labels[2]
+					for i, v := range values {
+						labels[i] = tr("settings.seconds", v)
+						if v == a.cfg.Network.MagnetTimeoutSec {
+							chosen = labels[i]
+						}
+					}
+					if chosen == "" {
+						chosen = labels[2]
+					}
+					if ui.Select(c.Key("magnet-timeout"), &chosen, labels).
+						Label(tr("settings.magnet_timeout")).Width(140).Changed() {
+						for i, label := range labels {
+							if label == chosen {
+								a.cfg.Network.MagnetTimeoutSec = values[i]
+							}
+						}
+						a.saveDownloadPrefs()
+						a.changed()
+					}
+				})
+			row(tr("settings.extra_trackers"),
+				tr("settings.extra_trackers_desc", len(a.cfg.Network.ExtraTrackers)), func() {
+					ui.Row(c).Gap(6).Children(func() {
+						if ui.Button(c.Key("import-trackers"), tr("settings.extra_trackers_import")).Clicked() {
+							a.importTrackers()
+						}
+						if ui.Button(c.Key("clear-trackers"), tr("settings.extra_trackers_clear")).Clicked() {
+							a.clearTrackers()
+						}
+					})
+				})
+			row(tr("settings.tracker_check"), tr("settings.tracker_check_desc"), func() {
+				if ui.Button(c.Key("tracker-check"), tr("settings.tracker_check")).Clicked() {
+					a.checkTrackers()
+				}
+			})
+			row(tr("settings.boost_now"), tr("settings.boost_now_desc"), func() {
+				if ui.Button(c.Key("boost-now"), tr("settings.boost_now")).Clicked() {
+					a.boostSources()
+				}
+			})
+			row(tr("settings.network_doctor"), tr("settings.network_doctor_desc"), func() {
+				if ui.Button(c.Key("network-doctor"), tr("settings.network_doctor")).Clicked() {
+					a.openNetworkDoctor()
+				}
+			})
+		})
+
 		group(tr("settings.group.tray"), func() {
 			row(tr("settings.show_tray"), tr("settings.show_tray_desc"), func() {
 				if ui.Switch(c.Key("show-tray"), &s.ShowTray).Label(tr("settings.show_tray")).Changed() {

@@ -23,6 +23,7 @@ import (
 	"mago/internal/config"
 	"mago/internal/format"
 	"mago/internal/i18n"
+	"mago/internal/netboost"
 	"mago/internal/store"
 )
 
@@ -36,16 +37,18 @@ type FileEntry struct {
 }
 
 type trackedTorrent struct {
-	task      store.Task
-	t         *torrent.Torrent
-	ctx       context.Context
-	cancel    context.CancelFunc
-	mu        sync.Mutex
-	gotInfo   bool
-	failed    bool
-	finished  bool   // 已完成，后续 tick 不再重复上报进度日志
-	pending   bool   // 元数据已就绪，等待用户选择文件
-	selection string // 用户选择的文件索引 JSON；空表示全部
+	task        store.Task
+	t           *torrent.Torrent
+	ctx         context.Context
+	cancel      context.CancelFunc
+	mu          sync.Mutex
+	gotInfo     bool
+	failed      bool
+	finished    bool   // 已完成，后续 tick 不再重复上报进度日志
+	pending     bool   // 元数据已就绪，等待用户选择文件
+	selection   string // 用户选择的文件索引 JSON；空表示全部
+	trackers    int    // 已注入的 tracker 数，供网络诊断显示
+	boostedWith string // 已注入清单的指纹，避免重复追加
 
 	// TorrentStats 没有直接的 DownloadRate 字段，
 	// 用每秒 UsefulData 字节增量计算瞬时下载速率。
@@ -96,6 +99,14 @@ func New(ctx context.Context, cfg *config.Config, st *store.Store) (*Session, er
 	tc.ListenPort = cfg.Network.ListenPort
 	tc.NoUpload = !cfg.Network.EnableUpload
 	tc.EstablishedConnsPerTorrent = cfg.Network.MaxPeers
+	// 找 peer 的四条路径显式按设置开关，便于诊断结果与用户设置一一对应。
+	// DHT / PEX / UPnP 端口映射默认全开；受限网络可在设置里单独关闭。
+	tc.NoDHT = !cfg.Network.EnableDHT
+	tc.DisablePEX = !cfg.Network.EnablePEX
+	tc.NoDefaultPortForwarding = !cfg.Network.EnablePortMapping
+	// 元数据来源（tracker / DHT）的等待窗口与总超时保持一致，避免 1 分钟
+	// 的库默认值让慢速 DHT 提前放弃。
+	tc.MetainfoSourcesTimeout = time.Duration(cfg.Network.MagnetTimeoutSec) * time.Second
 	// 使用新版推荐构造器替代已弃用的 NewFileWithCompletion。
 	tc.DefaultStorage = storage.NewFileOpts(storage.NewFileClientOpts{
 		ClientBaseDir:   cfg.Download.Dir,
@@ -348,23 +359,33 @@ func (s *Session) addTask(task store.Task) error {
 }
 
 func (s *Session) addTaskOpts(task store.Task, pending bool) error {
-	t, err := s.client.AddMagnet(task.Magnet)
+	short := format.ShortHash(task.InfoHash)
+	// 磁力链接常常不带 tracker；在加入会话时补上公共清单，让新设备不必
+	// 等 DHT 路由表慢慢建立。原始链接仍按用户输入持久化，不做改写。
+	list := s.cfg.AllTrackers()
+	boosted, added := netboost.Boost(task.Magnet, list)
+	t, err := s.client.AddMagnet(boosted)
 	if err != nil {
-		msg := i18n.T("log.add_magnet_fail", format.ShortHash(task.InfoHash), err)
+		msg := i18n.T("log.add_magnet_fail", short, err)
 		log.Print(msg)
 		s.failures.Add(1)
 		_ = s.store.UpdateProgress(task.InfoHash, task.Name, 0, 0, 0, 0, 0, err.Error())
 		s.emitError(task.InfoHash, err.Error())
 		return err
 	}
+	if added > 0 {
+		s.emitLog(i18n.T("log.trackers_added", short, added))
+	}
 	taskCtx, cancel := context.WithCancel(s.ctx)
 	tr := &trackedTorrent{
-		task:      task,
-		t:         t,
-		ctx:       taskCtx,
-		cancel:    cancel,
-		pending:   pending,
-		selection: task.Selection,
+		task:        task,
+		t:           t,
+		ctx:         taskCtx,
+		cancel:      cancel,
+		pending:     pending,
+		selection:   task.Selection,
+		trackers:    netboost.Count(boosted),
+		boostedWith: trackerFingerprint(list),
 	}
 	s.mu.Lock()
 	s.running = append(s.running, tr)
@@ -379,64 +400,109 @@ func (s *Session) waitForInfo(tr *trackedTorrent) {
 	defer timer.Stop()
 
 	short := format.ShortHash(tr.task.InfoHash)
-	select {
-	case <-tr.t.GotInfo():
-		tr.mu.Lock()
-		tr.gotInfo = true
-		tr.mu.Unlock()
+	// 新设备的 DHT 冷启动可能要几分钟；期间每 30 秒报一次「正在寻找来源」，
+	// 避免界面看起来像卡死，也让网络诊断有可观察的状态。
+	progress := time.NewTicker(30 * time.Second)
+	defer progress.Stop()
+	started := time.Now()
 
-		tr.t.SetMaxEstablishedConns(s.cfg.Network.MaxPeers)
-		files := tr.t.Files()
-		s.emitLog(i18n.T("log.metadata", short, format.HumanBytes(tr.t.Length()),
-			len(files), tr.t.Name()))
+	for {
+		select {
+		case <-tr.t.GotInfo():
+			tr.mu.Lock()
+			tr.gotInfo = true
+			tr.mu.Unlock()
 
-		var fileLines []string
-		entries := make([]FileEntry, 0, len(files))
-		for i, f := range files {
-			entries = append(entries, FileEntry{Index: i, Path: f.Path(), Length: f.Length()})
-			if i >= 200 {
-				break
+			tr.t.SetMaxEstablishedConns(s.cfg.Network.MaxPeers)
+			files := tr.t.Files()
+			s.emitLog(i18n.T("log.metadata", short, format.HumanBytes(tr.t.Length()),
+				len(files), tr.t.Name()))
+
+			var fileLines []string
+			entries := make([]FileEntry, 0, len(files))
+			for i, f := range files {
+				entries = append(entries, FileEntry{Index: i, Path: f.Path(), Length: f.Length()})
+				if i >= 200 {
+					break
+				}
+				fileLines = append(fileLines, f.Path())
+				if i < 20 {
+					s.emitLog(i18n.T("log.file_item", short, format.HumanBytes(f.Length()), f.Path()))
+				}
 			}
-			fileLines = append(fileLines, f.Path())
-			if i < 20 {
-				s.emitLog(i18n.T("log.file_item", short, format.HumanBytes(f.Length()), f.Path()))
+			if len(files) > 20 {
+				s.emitLog(i18n.T("log.files_more", short, len(files)-20))
 			}
-		}
-		if len(files) > 20 {
-			s.emitLog(i18n.T("log.files_more", short, len(files)-20))
-		}
-		filesText := strings.Join(fileLines, "\n")
-		if err := s.store.UpdateFiles(tr.task.InfoHash, filesText); err != nil {
-			log.Print(i18n.T("log.save_files_fail", short, err))
-		}
-		tr.task.Files = filesText
-		tr.task.Name = tr.t.Name()
-		tr.task.TotalBytes = tr.t.Length()
-		s.emitTask(tr.task)
+			filesText := strings.Join(fileLines, "\n")
+			if err := s.store.UpdateFiles(tr.task.InfoHash, filesText); err != nil {
+				log.Print(i18n.T("log.save_files_fail", short, err))
+			}
+			tr.task.Files = filesText
+			tr.task.Name = tr.t.Name()
+			tr.task.TotalBytes = tr.t.Length()
+			s.emitTask(tr.task)
 
-		s.exportTorrent(tr)
+			s.exportTorrent(tr)
 
-		tr.mu.Lock()
-		pending := tr.pending
-		tr.mu.Unlock()
-		if pending {
-			s.emitLog(i18n.T("log.wait_selection", short, len(files)))
-			s.emitFiles(tr.task.InfoHash, tr.t.Name(), entries)
-		} else {
-			s.applySelection(tr)
+			tr.mu.Lock()
+			pending := tr.pending
+			tr.mu.Unlock()
+			if pending {
+				s.emitLog(i18n.T("log.wait_selection", short, len(files)))
+				s.emitFiles(tr.task.InfoHash, tr.t.Name(), entries)
+			} else {
+				s.applySelection(tr)
+			}
+			return
+		case <-progress.C:
+			snap := s.Snapshot()
+			s.emitLog(i18n.T("log.searching_peers", short,
+				int(time.Since(started).Seconds()), snap.DHTNodes, snap.ActivePeers))
+		case <-timer.C:
+			msg := i18n.T("log.timeout", short, timeout)
+			s.emitLog(msg)
+			tr.mu.Lock()
+			tr.failed = true
+			tr.mu.Unlock()
+			s.failures.Add(1)
+			errMsg := i18n.T("err.metadata_timeout")
+			_ = s.store.UpdateProgress(tr.task.InfoHash, tr.task.Name, 0, 0, 0, 0, 0, errMsg)
+			s.emitError(tr.task.InfoHash, errMsg)
+			return
+		case <-tr.ctx.Done():
+			return
 		}
-	case <-timer.C:
-		msg := i18n.T("log.timeout", short, timeout)
-		s.emitLog(msg)
-		tr.mu.Lock()
-		tr.failed = true
-		tr.mu.Unlock()
-		s.failures.Add(1)
-		errMsg := i18n.T("err.metadata_timeout")
-		_ = s.store.UpdateProgress(tr.task.InfoHash, tr.task.Name, 0, 0, 0, 0, 0, errMsg)
-		s.emitError(tr.task.InfoHash, errMsg)
-	case <-tr.ctx.Done():
 	}
+}
+
+// BoostTrackers 在不清空现有任务的前提下，把当前 tracker 清单追加到会话内
+// 所有任务上。用于用户新增自定义 tracker 后「立即补充来源」，无需重启。
+func (s *Session) BoostTrackers() int {
+	list := s.cfg.AllTrackers()
+	if s.client == nil || len(list) == 0 {
+		return 0
+	}
+	fingerprint := trackerFingerprint(list)
+	s.mu.Lock()
+	running := append([]*trackedTorrent(nil), s.running...)
+	s.mu.Unlock()
+	count := 0
+	for _, tr := range running {
+		if tr.t == nil {
+			continue
+		}
+		tr.mu.Lock()
+		if tr.boostedWith == fingerprint {
+			tr.mu.Unlock()
+			continue
+		}
+		tr.boostedWith = fingerprint
+		tr.trackers = len(list)
+		tr.mu.Unlock()
+		tr.t.AddTrackers([][]string{list})
+		count++
+	}
+	return count
 }
 
 func (s *Session) find(infohash string) *trackedTorrent {

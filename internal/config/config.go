@@ -11,9 +11,11 @@ import (
 	"strings"
 
 	"mago/internal/i18n"
+	"mago/internal/netboost"
 )
 
 // 界面设置里下载参数的键名；CLI 与桌面端读同一份数据。
+// 新增网络能力时只加一个键常量，FromSettings / ToSettings 各补一行即可。
 const (
 	KeyDownloadDir   = "downloadDir"
 	KeyRateLimitKB   = "rateLimitKB"
@@ -23,13 +25,23 @@ const (
 	KeyMagnetTimeout = "magnetTimeoutSec"
 	KeySaveTorrent   = "saveTorrent"
 	KeyTorrentDir    = "torrentDir"
+	KeyEnableDHT     = "enableDHT"
+	KeyEnablePEX     = "enablePEX"
+	KeyEnablePortMap = "enablePortMapping"
+	KeyAutoTrackers  = "autoTrackers"
+	KeyExtraTrackers = "extraTrackers"
+	// KeyDisabledTrackers 保存被活性检测停用的内置 tracker。内置清单是代码
+	// 常量，不能真删，所以用持久化排除表在 AllTrackers 里过滤。
+	KeyDisabledTrackers = "disabledTrackers"
 )
 
 const (
-	defaultRateLimitKB   = 0
-	defaultListenPort    = 42069
-	defaultMaxPeers      = 50
-	defaultMagnetTimeout = 120
+	defaultRateLimitKB = 0
+	defaultListenPort  = 42069
+	defaultMaxPeers    = 50
+	// 新设备首次启动时 DHT 路由表为空，找 peer 可能要几分钟；给足等待窗口，
+	// 并通过等待期间的进度日志让用户看到「正在寻找来源」而不是疑似卡死。
+	defaultMagnetTimeout = 300
 )
 
 // Config 保存所有运行时参数。用户可调项由界面设置覆盖，其余按数据目录推导。
@@ -49,6 +61,13 @@ type NetworkConfig struct {
 	EnableUpload     bool
 	MaxPeers         int
 	MagnetTimeoutSec int
+	// 找 peer 的四条路径，全部默认开启；受限网络可按诊断建议单独关闭。
+	EnableDHT         bool
+	EnablePEX         bool
+	EnablePortMapping bool
+	AutoTrackers      bool
+	ExtraTrackers     []string
+	DisabledTrackers  []string
 }
 
 type StorageConfig struct {
@@ -69,10 +88,14 @@ func Default(dataDir string) *Config {
 	cfg := &Config{
 		Download: DownloadConfig{RateLimitKB: defaultRateLimitKB},
 		Network: NetworkConfig{
-			ListenPort:       defaultListenPort,
-			EnableUpload:     true,
-			MaxPeers:         defaultMaxPeers,
-			MagnetTimeoutSec: defaultMagnetTimeout,
+			ListenPort:        defaultListenPort,
+			EnableUpload:      true,
+			MaxPeers:          defaultMaxPeers,
+			MagnetTimeoutSec:  defaultMagnetTimeout,
+			EnableDHT:         true,
+			EnablePEX:         true,
+			EnablePortMapping: true,
+			AutoTrackers:      true,
 		},
 		Storage: StorageConfig{SaveTorrent: &on},
 	}
@@ -108,21 +131,58 @@ func FromSettings(all map[string]string, dataDir string) *Config {
 	if v := strings.TrimSpace(all[KeyTorrentDir]); v != "" {
 		cfg.Storage.TorrentDir = resolvePath(dataDir, v)
 	}
+	if v, ok := parseBool(all[KeyEnableDHT]); ok {
+		cfg.Network.EnableDHT = v
+	}
+	if v, ok := parseBool(all[KeyEnablePEX]); ok {
+		cfg.Network.EnablePEX = v
+	}
+	if v, ok := parseBool(all[KeyEnablePortMap]); ok {
+		cfg.Network.EnablePortMapping = v
+	}
+	if v, ok := parseBool(all[KeyAutoTrackers]); ok {
+		cfg.Network.AutoTrackers = v
+	}
+	if v := netboost.ParseTrackers(all[KeyExtraTrackers]); len(v) > 0 {
+		cfg.Network.ExtraTrackers = v
+	}
+	if v := netboost.ParseTrackers(all[KeyDisabledTrackers]); len(v) > 0 {
+		cfg.Network.DisabledTrackers = v
+	}
 	return cfg
 }
 
 // ToSettings 把用户可调项写回界面设置的键空间，供设置界面保存。
 func (c *Config) ToSettings() map[string]string {
 	return map[string]string{
-		KeyDownloadDir:   c.Download.Dir,
-		KeyRateLimitKB:   strconv.Itoa(c.Download.RateLimitKB),
-		KeyListenPort:    strconv.Itoa(c.Network.ListenPort),
-		KeyEnableUpload:  strconv.FormatBool(c.Network.EnableUpload),
-		KeyMaxPeers:      strconv.Itoa(c.Network.MaxPeers),
-		KeyMagnetTimeout: strconv.Itoa(c.Network.MagnetTimeoutSec),
-		KeySaveTorrent:   strconv.FormatBool(c.SaveTorrentEnabled()),
-		KeyTorrentDir:    c.Storage.TorrentDir,
+		KeyDownloadDir:      c.Download.Dir,
+		KeyRateLimitKB:      strconv.Itoa(c.Download.RateLimitKB),
+		KeyListenPort:       strconv.Itoa(c.Network.ListenPort),
+		KeyEnableUpload:     strconv.FormatBool(c.Network.EnableUpload),
+		KeyMaxPeers:         strconv.Itoa(c.Network.MaxPeers),
+		KeyMagnetTimeout:    strconv.Itoa(c.Network.MagnetTimeoutSec),
+		KeySaveTorrent:      strconv.FormatBool(c.SaveTorrentEnabled()),
+		KeyTorrentDir:       c.Storage.TorrentDir,
+		KeyEnableDHT:        strconv.FormatBool(c.Network.EnableDHT),
+		KeyEnablePEX:        strconv.FormatBool(c.Network.EnablePEX),
+		KeyEnablePortMap:    strconv.FormatBool(c.Network.EnablePortMapping),
+		KeyAutoTrackers:     strconv.FormatBool(c.Network.AutoTrackers),
+		KeyExtraTrackers:    strings.Join(c.Network.ExtraTrackers, "\n"),
+		KeyDisabledTrackers: strings.Join(c.Network.DisabledTrackers, "\n"),
 	}
+}
+
+// AllTrackers 返回本次会话要使用的 tracker 清单：内置公共清单 + 用户自定义，
+// 去重后按「内置优先」排列，再排除活性检测停用的项。关闭自动补充时只用用户
+// 清单；清单为空表示完全依赖 DHT。以后要换成远程可更新清单，只改这一处即可。
+func (c *Config) AllTrackers() []string {
+	var list []string
+	if c.Network.AutoTrackers {
+		list = netboost.Merge(netboost.DefaultTrackers, c.Network.ExtraTrackers)
+	} else {
+		list = c.Network.ExtraTrackers
+	}
+	return netboost.FilterDisabled(list, c.Network.DisabledTrackers)
 }
 
 func intAtLeast(v string, min int) (int, bool) {

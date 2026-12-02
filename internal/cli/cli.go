@@ -57,6 +57,10 @@ func Run(args []string) error {
 	if len(args) > 0 && args[0] == "config" {
 		return runConfigCommand(dataDir, cfg, args[1:])
 	}
+	// doctor 独立于下载会话：不打印启动日志，保证 --json 输出是纯 JSON。
+	if len(args) > 0 && args[0] == "doctor" {
+		return runDoctor(dataDir, cfg, st, args[1:])
+	}
 	log.Print(i18n.T("cli.settings_loaded", cfg.Download.RateLimitKB))
 
 	app := &App{cfg: cfg, st: st}

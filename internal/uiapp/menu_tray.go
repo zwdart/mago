@@ -91,6 +91,8 @@ func (a *app) setMenu() {
 		{Label: tr("menu.decrease_size"), Accelerator: "CmdOrCtrl+-", Click: run(func() { a.adjustDetailSize(-1) })},
 		mygo.Separator(),
 		{Label: tr("menu.layout"), Submenu: layoutSub},
+		mygo.Separator(),
+		{Label: tr("menu.network_doctor"), Click: run(a.openNetworkDoctor)},
 	}
 	windowItems := []*mygo.MenuItem{
 		{Role: mygo.RoleMinimize, Label: tr("menu.minimize")},
